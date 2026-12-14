@@ -1,0 +1,90 @@
+name: Bug Report
+description: Report a reproducible defect in xwall.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report a bug. Please fill out every required field and redact all secrets before submitting.
+
+  - type: input
+    id: version
+    attributes:
+      label: xwall version
+      description: Output of `xwall version` or the exact release/commit you tested.
+      placeholder: xwall v2.0.0
+    validations:
+      required: true
+
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      description: Which part of xwall is affected?
+      options:
+        - Server
+        - Client CLI
+        - pkg/xwallclient
+        - Control API
+        - Documentation
+    validations:
+      required: true
+
+  - type: input
+    id: os_arch
+    attributes:
+      label: OS / Architecture
+      description: Operating system, distribution/version, and CPU architecture.
+      placeholder: Linux amd64 (Ubuntu 24.04) / Windows 11 amd64
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: configuration_mode
+    attributes:
+      label: Configuration mode
+      description: Select all enabled features relevant to the failure.
+      options:
+        - label: h2_mode split
+        - label: h2_mode packet-up
+        - label: transport xdrop (s3 / gdrive)
+        - label: multi-user
+        - label: Control API
+        - label: UDP / FullCone
+
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: What happened & steps to reproduce
+      description: Describe the expected behavior, actual behavior, and a minimal step-by-step reproduction.
+      placeholder: |
+        1. Start the server with ...
+        2. Start the client with ...
+        3. Open ...
+        4. Observe ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs_config
+    attributes:
+      label: Sanitized config & logs
+      description: Include relevant configuration and log excerpts only after sanitizing them.
+      placeholder: |
+        Paste sanitized configuration and logs here.
+        Remove private_key, psk, api_token, passwords, and real public/private IP addresses.
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: pre_submission
+    attributes:
+      label: Pre-submission checklist
+      options:
+        - label: I checked SECURITY.md and this is not a security vulnerability report.
+          required: true
+        - label: I removed private_key, psk, api_token, credentials, and real IP addresses from all attachments.
+          required: true
+        - label: I verified that the issue is reproducible on the latest released version.
+          required: true

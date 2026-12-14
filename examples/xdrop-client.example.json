@@ -1,0 +1,24 @@
+{
+  "_comment": "pool_size defaults to 1 for transport=xdrop (halves S3 API traffic and avoids knock overwrite in get mode). Use discovery_mode='list' when multiple devices share one PSK.",
+  "socks5_listen": "127.0.0.1:10808",
+  "transport": "xdrop",
+  "server_pub_key": "REPLACE_WITH_XWALL_KEYGEN_PUBLIC_KEY",
+  "psk": "REPLACE_WITH_XWALL_ADDUSER_PSK",
+  "cipher": "aes-256-gcm",
+  "pool_size": 1,
+  "xdrop": {
+    "backend": "s3",
+    "endpoint": "https://storage.yandexcloud.net",
+    "region": "ru-central1",
+    "bucket": "example-bucket",
+    "prefix": "sync",
+    "access_key": "YOUR_ACCESS_KEY",
+    "secret_key": "YOUR_SECRET_KEY",
+    "path_style": false,
+    "fingerprint": "chrome",
+    "preset": "balanced",
+    "discovery_mode": "auto",
+    "poll_jitter_pct": 25,
+    "max_rate_mbps": 0
+  }
+}

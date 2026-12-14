@@ -1,0 +1,28 @@
+{
+  "_comment": "Client IAM policy omits s3:ListBucket; S3 returns 403 AccessDenied on GET of non-existent s2c keys, which XDrop treats as not-found automatically while keeping 403 on PUT/auth errors fatal.",
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "XDropClientLeastPrivilegeNoListNoDelete",
+      "Effect": "Allow",
+      "Action": [
+        "s3:PutObject"
+      ],
+      "Resource": [
+        "arn:aws:s3:::example-bucket/sync/k/REPLACE_WITH_USER_TAG",
+        "arn:aws:s3:::example-bucket/sync/k/REPLACE_WITH_USER_TAG-*",
+        "arn:aws:s3:::example-bucket/sync/u/REPLACE_WITH_USER_TAG/*/c2s/*"
+      ]
+    },
+    {
+      "Sid": "XDropClientReadDownlinkOnly",
+      "Effect": "Allow",
+      "Action": [
+        "s3:GetObject"
+      ],
+      "Resource": [
+        "arn:aws:s3:::example-bucket/sync/u/REPLACE_WITH_USER_TAG/*/s2c/*"
+      ]
+    }
+  ]
+}

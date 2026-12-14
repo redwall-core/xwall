@@ -1,0 +1,48 @@
+name: Feature Request
+description: Propose a new capability or improvement for xwall.
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please describe the operational problem first. xwall has strict architectural non-goals and wire-compatibility constraints.
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem / Use case
+      description: What operational problem are you trying to solve? Who benefits and in what environment?
+      placeholder: Describe the concrete use case, network environment, and current limitation.
+    validations:
+      required: true
+
+  - type: textarea
+    id: solution
+    attributes:
+      label: Proposed solution
+      description: Describe the behavior you would like to see. Include alternatives you considered.
+      placeholder: Describe the proposed behavior, configuration surface, and alternatives.
+    validations:
+      required: true
+
+  - type: dropdown
+    id: wire_compatibility
+    attributes:
+      label: Wire compatibility impact
+      description: Does this proposal affect the frozen xwall v2.0.0 wire format?
+      options:
+        - None (client/server/API only)
+        - Backward-compatible
+        - Breaking wire change
+        - Not sure
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: scope_check
+    attributes:
+      label: Scope check
+      options:
+        - label: I read the Non-Goals section in docs/PROTOCOL.md and believe this request is in scope.
+          required: true

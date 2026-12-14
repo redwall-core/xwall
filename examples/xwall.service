@@ -1,0 +1,50 @@
+# xwall.service — hardened systemd unit for the xwall v2.0.0 server endpoint.
+#
+# Install:
+#   sudo useradd --system --no-create-home --shell /usr/sbin/nologin xwall
+#   sudo usermod -aG xwall www-data
+#   sudo install -m 755 bin/xwall-linux-amd64 /usr/local/bin/xwall
+#   sudo install -d -m 750 -o root -g xwall /etc/xwall
+#   sudo install -m 640 -o root -g xwall examples/server.example.json /etc/xwall/server.json
+#   sudo install -m 644 examples/xwall.service /etc/systemd/system/xwall.service
+#   sudo systemctl daemon-reload && sudo systemctl enable --now xwall
+
+[Unit]
+Description=xwall v2 — Red Wall zero-signature transport server
+Documentation=https://github.com/redwall-core/xwall
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=xwall
+Group=xwall
+UMask=0007
+ExecStart=/usr/local/bin/xwall server -c /etc/xwall/server.json
+Restart=on-failure
+RestartSec=3
+
+LimitNOFILE=65536
+MemoryMax=512M
+Environment=GOMEMLIMIT=384MiB
+
+# Hardening: no root capabilities needed when listening on unix:/dev/shm/xwall.sock
+# behind Nginx (add CAP_NET_BIND_SERVICE only if using built-in TLS on :443).
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+ReadOnlyPaths=/etc/xwall
+ReadWritePaths=/dev/shm
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=true
+LockPersonality=true
+
+[Install]
+WantedBy=multi-user.target

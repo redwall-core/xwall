@@ -1,0 +1,233 @@
+# xwall v2.0.0
+
+[English](README.md) | [Русский](README.ru.md)
+
+**xwall** is a high-performance, TCP-only VPN transport and stream-multiplexing engine engineered for high-censorship networks (TSPU / DPI) with strict focus on **ultra-low latency** for messengers, web browsing, and interactive applications, **zero-drop stream migration**, and **post-quantum end-to-end encryption**.
+
+![xwall v2.0.0 Transport Modes Throughput](docs/assets/bench-transports.svg)
+
+---
+
+## Architecture Overview
+
+`xwall v2.0.0` uses a clean 3-layer modular stack:
+
+```text
++-----------------------------------------------------------------------------+
+|  Local Inbound (Client: SOCKS5 TCP+UDP + HTTP CONNECT) / Outbound (Server)  |
++-----------------------------------------------------------------------------+
+|  Layer 3: Resilient Multiplexer (internal/mux)                              |
+|    - 3-Lane Priority QoS: Lane 0 Control | Lane 1 Realtime | Lane 2 Bulk   |
+|    - Zero-Drop Stream Migration (16 KiB -> 4 MiB rings, max_memory_mb)     |
+|    - FullCone UDP-over-TCP + Proactive Jittered Link Rotation               |
++-----------------------------------------------------------------------------+
+|  Layer 2: E2E Post-Quantum Handshake & Envelope (internal/crypto)           |
+|    - X25519 (static + ephemeral) + ML-KEM-1024 + 256-bit PSK (HKDF-SHA384) |
+|    - Zero-Alloc AEAD Envelopes (AES-256-GCM default, ChaCha20, AES-128-GCM)|
+|    - Cookie: _sid Pre-Auth Gate + 2-Phase Anti-Replay Cache                 |
++-----------------------------------------------------------------------------+
+|  Layer 1: Pluggable Carrier (internal/carrier)                              |
+|    - HTTP/2 over uTLS TLS 1.3 (stream / split / packet-up)                  |
+|    - XDrop Async Object Storage (S3 SigV4 / Google Drive API v3)            |
++-----------------------------------------------------------------------------+
+```
+
+### Transport Mode Selection Matrix
+
+| Mode | Carrier | Best For | CDN / Buffering WAF | Whitelist / Cloud-Only Networks | Client TCP Budget (Default) |
+|---|---|---|---|---|---|
+| **`stream`** (default) | HTTP/2 full-duplex `POST` (`application/grpc`) | Direct VPS behind Nginx (`grpc_pass`) or standalone TLS | **Yes on Cloudflare** with `gRPC: ON` (requires unbuffered full-duplex H2) | No | `pool_size=2 × h2_streams=1` = **2 TCP** (peak 3 during rotation) |
+| **`split`** | HTTP/2 `GET` downlink + streaming `POST` uplink | Unbuffered reverse proxies, asymmetric downlink/uplink (`dl`) | **No on Cloudflare** (blocked by POST buffering; requires `proxy_request_buffering off`) | No | **2–4 TCP** (separate `dl` supported) |
+| **`packet-up`** | HTTP/2 `GET` downlink + finite chunked `POST`s | **Cloudflare CDN**, buffering WAFs, strict HTTP proxies | **Yes** (works behind any buffering CDN/WAF, no `gRPC` toggle needed) | No | **2 TCP** (finite `256 KiB` POSTs, `204 No Content`) |
+| **`xdrop` (`s3`)** | S3-compatible object storage (SigV4 over uTLS) | Networks allowing only domestic/cloud S3 endpoints | N/A (object storage API) | **Yes** (Yandex Cloud, VK Cloud, AWS, R2, etc.) | `pool_size=1` (standard HTTPS to S3) |
+| **`xdrop` (`gdrive`)** | Google Drive API v3 (OAuth2 over uTLS) | Networks allowing Google APIs | N/A (Google Drive API) | **Yes** (Google API endpoints) | `pool_size=1` (standard HTTPS to Drive) |
+
+---
+
+## Quick Start
+
+### 1. Build (Requires Go 1.27.5+)
+
+```bash
+git clone https://github.com/redwall-core/xwall.git
+cd xwall
+make build
+# Binary: bin/xwall (or bin/xwall.exe on Windows)
+```
+
+### 2. Generate Keys & Tokens
+
+```bash
+./bin/xwall keygen      # Generates server X25519 private_key, server_pub_key, and 256-bit PSK
+./bin/xwall gentoken    # Generates a 43-char base64url api_token for the Control API
+./bin/xwall adduser alice   # Generates a new user JSON entry and xwall:// template on stdout
+```
+
+### 3. Deploy Server Behind Nginx (`h2c` over Unix Socket)
+
+1. Copy [examples/server.example.json](examples/server.example.json) to `/etc/xwall/server.json` and fill in `private_key`, `users`, `path`, and `api_token`.
+2. Configure Nginx using [examples/nginx-stream.example.conf](examples/nginx-stream.example.conf) (`proxy_protocol` SNI router + TLS 1.3 `X25519MLKEM768` + `grpc_pass` for `stream` and `proxy_pass` for `split`/`packet-up`) and host a real static website in `/var/www/decoy`.
+3. Install the hardened systemd unit [examples/xwall.service](examples/xwall.service):
+
+```bash
+sudo systemctl enable --now xwall
+```
+
+### 4. Deploy Behind Cloudflare CDN (`packet-up`)
+
+On the server, keep `transport: "h2c"` behind Nginx (no changes needed; `packet-up` works even when Cloudflare buffers POST request bodies). On the client:
+
+```json
+{
+  "socks5_listen": "127.0.0.1:10808",
+  "server_addr": "edge.example.com:443",
+  "server_pub_key": "<server_pub_key>",
+  "psk": "<user_psk>",
+  "sni": "edge.example.com",
+  "path": "/cdn/replace-with-random-path",
+  "split_path": "/cdn/replace-with-random-post",
+  "h2_mode": "packet-up",
+  "max_each_post_bytes": 262144,
+  "packet_up_concurrency": 2,
+  "h2_streams": 1,
+  "pool_size": 2
+}
+```
+
+### 5. Deploy `XDrop` Over S3 (Separate IAM Keys + Lifecycle Rule)
+
+1. Create a private S3 bucket and configure a **Bucket Lifecycle Rule** expiring objects under your `prefix` (e.g. `sync/`) after **1 day** as a safety net.
+2. Create **two separate IAM credentials**:
+   - **Server key:** `s3:PutObject`, `s3:GetObject`, `s3:DeleteObject`, `s3:ListBucket` on `sync/*`.
+   - **Client key (least-privilege):** use [examples/xdrop-s3-iam-policy.example.json](examples/xdrop-s3-iam-policy.example.json) — grants only `PutObject` on `k/<tag>*` + `u/<tag>/*/c2s/*` and `GetObject` on `u/<tag>/*/s2c/*` (**no `s3:ListBucket`**, **no `s3:DeleteObject`**).
+3. Start the server with [examples/xdrop-server.example.json](examples/xdrop-server.example.json) and the client with [examples/xdrop-client.example.json](examples/xdrop-client.example.json).
+
+### 6. Run Client (JSON Config or `xwall://` URI)
+
+```bash
+./bin/xwall client -c client.json
+# Or directly from a share URI:
+./bin/xwall client -u "xwall://<psk>@edge.example.com:443?pbk=<pub>&path=/api/secret&mode=packet-up#Edge-01"
+```
+
+For desktop GUI proxy clients with TUN support, see the companion fork **xwall-meta**.
+
+---
+
+## Configuration Reference
+
+### `server.json`
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `listen` | `string` | required (`h2c`/`tls`) | `"unix:/dev/shm/xwall.sock"` or `"host:port"`. Unused when `transport: "xdrop"`. |
+| `transport` | `string` | `"h2c"` | `"h2c"` (behind reverse proxy), `"tls"` (standalone TLS 1.3 + H2), or `"xdrop"`. |
+| `path` | `string` | required (`h2c`/`tls`) | Secret HTTP/2 path (`2..128` chars, leading `/`, no `//` or `..`). |
+| `split_path` | `string` | `""` | Optional separate POST uplink path for `split` and `packet-up` modes. |
+| `tls_cert`, `tls_key` | `string` | `""` | PEM certificate & key paths (required when `transport: "tls"`). |
+| `decoy_root`, `decoy_url` | `string` | `""` | Static decoy directory or upstream HTTP decoy URL (mutually exclusive). |
+| `private_key` | `string` | required | 32-byte server X25519 static private key (raw base64url). |
+| `psk` | `string` | `""` | Single-user 32-byte PSK (mapped to `"default"`). Mutually exclusive with `users`; both may be omitted if `api_listen` is set. |
+| `users` | `[]object` | `[]` | Named multi-user credentials `[{"name": "...", "psk": "..."}]` (up to `10,000` users). Mutually exclusive with `psk`; both may be omitted if `api_listen` is set. |
+| `stats_listen` | `string` | `""` | Loopback-only HTTP address (e.g. `"127.0.0.1:9090"`) serving `GET /stats`. |
+| `api_listen`, `api_token` | `string` | `""` | Loopback-only Control API address (`/api/v1/*`) and Bearer token (`32..256` ASCII chars). |
+| `allow_private_targets` | `bool` | `false` | Permit dialing loopback/RFC1918/link-local targets. Keep `false` in production (SSRF protection). |
+| `split_h1_early_response` | `bool` | `false` | Send immediate HTTP 200 on HTTP/1.1 split POST. Keep `false` behind Nginx `proxy_pass`. |
+| `trust_proxy_headers` | `bool` | `false` | Trust `X-Real-IP` on TCP listeners (`unix:` listeners always trust `X-Real-IP`). |
+| `session_idle_timeout_sec` | `int` | `300` | Idle session reap timeout in seconds (`<= 2592000`). |
+| `max_memory_mb` | `*int` | `256` | Global server stream ring memory budget in MiB (`0` disables limit; `<= 1048576`). |
+| `xdrop` | `object` | `null` | Required when `transport: "xdrop"` (see XDrop table below). |
+
+### `client.json`
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `socks5_listen` | `string` | `"127.0.0.1:10808"` | Local SOCKS5 (TCP + UDP ASSOCIATE) and HTTP CONNECT listener. |
+| `allow_insecure_bind` | `bool` | `false` | Allow non-loopback `socks5_listen` without authentication. |
+| `transport` | `string` | `"h2"` | `"h2"` or `"xdrop"`. |
+| `server_addr` | `string` | required (`h2`) | Primary `host:port` endpoint. |
+| `downlink_addr` | `string` | `""` | Optional separate downlink `host:port` (`split` / `packet-up`). |
+| `downlink_sni` | `string` | `""` | Optional SNI override for `downlink_addr`. |
+| `server_pub_key`, `psk` | `string` | required | Server X25519 public key and 32-byte PSK (raw base64url). |
+| `sni` | `string` | from `server_addr` | TLS ClientHello SNI (required when `server_addr` is an IP literal). |
+| `path`, `split_path` | `string` | required / `""` | Secret HTTP/2 path and optional separate POST uplink path. |
+| `h2_mode` | `string` | `"stream"` | `"stream"`, `"split"`, or `"packet-up"`. |
+| `max_each_post_bytes` | `int` | `262144` | Max payload per finite POST in `packet-up` mode (`65536..4194304`). |
+| `packet_up_concurrency` | `int` | `2` | Concurrent in-flight POSTs per link in `packet-up` mode (`1..4`). |
+| `fingerprint` | `string` | `"chrome"` | uTLS profile: `"chrome"`, `"firefox"`, `"safari"`, or `"randomized"`. |
+| `h2_streams` | `int` | `1` | Concurrent HTTP/2 streams per TLS connection (`1..4`). |
+| `cipher` | `string` | `"aes-256-gcm"` | E2E AEAD cipher: `"aes-256-gcm"`, `"chacha20-poly1305"`, or `"aes-128-gcm"`. |
+| `pool_size` | `int` | `2` (`1` for `xdrop`) | Logical carrier links per direction (`1..16`). |
+| `bind_addr` | `string` | `""` | Optional local outbound IP bind address. |
+| `tls_cert_sha256` | `string` | `""` | Optional 64-hex SHA-256 leaf or SPKI pin for `server_addr`. |
+| `downlink_tls_cert_sha256` | `string` | `""` | Optional 64-hex SHA-256 pin for `downlink_addr` (inherits `tls_cert_sha256`). |
+| `idle_pool_timeout` | `string` | `"120s"` (`h2`) / `xdrop.sleep_after_sec` (`45s` balanced, `30s` eco, `60s` fast) | Idle pool scale-down threshold (`"0s"` disables). |
+| `xdrop` | `object` | `null` | Required when `transport: "xdrop"`. |
+
+### `xdrop` Block (`server.json` & `client.json`)
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `backend` | `string` | `"s3"` | `"s3"` (AWS SigV4) or `"gdrive"` (Google Drive API v3). |
+| `endpoint`, `region`, `bucket` | `string` | required (`s3`) | S3 HTTPS endpoint URL, signing region, and bucket name. |
+| `access_key`, `secret_key`, `session_token` | `string` | required (`s3`) | S3 credentials (and optional temporary STS token). |
+| `path_style` | `bool` | `false` | Use `https://endpoint/bucket/key` instead of virtual-hosted style. |
+| `folder_id`, `client_id`, `client_secret`, `refresh_token` | `string` | required (`gdrive`) | Google Drive target folder ID and OAuth2 credentials. |
+| `token_url`, `api_base_url` | `string` | Google defaults | Optional HTTPS endpoint overrides for `gdrive`. |
+| `prefix` | `string` | `"xdrop"` | Object key namespace prefix: `[A-Za-z0-9._/-]` only (no `..`, `//`, spaces, or control characters). |
+| `fronting_addr`, `fronting_port` | `string` / `int` | `""` / `0` | Optional TCP dial override for domain fronting (`0..65535`). |
+| `fingerprint` | `string` | `"chrome"` | uTLS fingerprint (`chrome`, `firefox`, `safari`, `randomized`). |
+| `tls_cert_sha256` | `string` | `""` | Optional 64-hex leaf/SPKI SHA-256 pin for S3 or Drive API endpoint. |
+| `token_tls_cert_sha256` | `string` | `""` | Optional 64-hex leaf/SPKI SHA-256 pin for Drive OAuth2 `token_url` (`gdrive` only). |
+| `bind_addr` | `string` | `""` | Optional local outbound IP bind address. |
+| `preset` | `string` | `"balanced"` | Timing preset: `"eco"` (`1 MiB` / `15s` sleep), `"balanced"` (`512 KiB` / `10s`), `"fast"` (`256 KiB` / `5s`). |
+| `segment_bytes` | `int` | preset | Max object size (`65536..4194304`). |
+| `send_interval_ms`, `active_poll_ms`, `wake_max_poll_ms`, `sleep_poll_ms`, `sleep_after_sec` | `int` | preset | Fine-grained 3-phase polling overrides. |
+| `concurrency` | `int` | preset (`1..4`) | Parallel in-order prefetch workers. |
+| `missing_segment_timeout_ms`, `session_ttl_sec` | `int` | `30000` / `120` | Gap timeout and server-side idle link TTL. |
+| `discovery_mode` | `string` | `"auto"` | `"auto"` (`GET` for `<= 10` users, `LIST` for `> 10`), `"get"`, or `"list"`. |
+| `poll_jitter_pct` | `*int` | `25` | Cryptographic symmetric poll jitter (`0..50`%). |
+| `night_hours`, `night_utc_offset`, `night_scale` | `string` / `int` | `""` / `0` / `1` | Sleep-phase night window (`"HH:MM-HH:MM"`), UTC offset (`-12..+14`), multiplier (`1..6`). |
+| `max_rate_mbps` | `int` | `0` | Optional outbound `PUT` throughput cap in Mbps (`0..1000`, `0` = unlimited). |
+
+### Canonical `xwall://` Share URI
+
+```text
+xwall://<base64url_psk>@<host>:<port>?pbk=<base64url_pub>&path=<secret_path>[&split_path=<path>][&sni=<domain>][&mode=stream|split|packet-up][&fp=chrome|firefox|safari|randomized][&pool=2][&idle=120s][&h2_streams=1][&dl=<host:port>][&dl_sni=<domain>][&pcs=<64hex>][&dl_pcs=<64hex>][&cipher=aes-256-gcm]#<NodeName>
+```
+
+### Control API & Metrics (Loopback-Only)
+
+- **`GET /stats`** (on `stats_listen`): JSON snapshot of active sessions, active streams, active UDP flows, ring memory usage, per-user byte counters, and `total_retx_bytes`.
+- **Authenticated Control API** (on `api_listen`, requires `Authorization: Bearer <api_token>` and loopback `Host`):
+  - `GET /api/v1/health` — liveness check.
+  - `GET /api/v1/stats` — full metrics snapshot.
+  - `POST /api/v1/stats/reset` — reset byte counters globally or for `{"user": "alice"}`.
+  - `GET /api/v1/users` — returns `{"users": [...]}` array of `UserStatsSnapshot` objects (`name`, `bytes_in`, `bytes_out`, `active_sessions`, etc.; never leaks PSKs).
+  - `POST /api/v1/users` — hot-add user `{"name": "bob", "psk": "..."}`.
+  - `DELETE /api/v1/users/{name}` — hot-remove user and kick active sessions.
+  - `POST /api/v1/users/{name}/kick` — immediately terminate all active sessions for `{name}`.
+- **Hot-Reload (`SIGHUP` on Unix):** reloads `users[]` and TLS certificates without dropping unaffected active sessions.
+
+---
+
+## Threat Model & Design Trade-offs
+
+- **TCP-Only Carrier:** Application UDP rides inside HTTP/2 + TCP (FullCone UDP-over-TCP). This eliminates UDP blocking/throttling by TSPU/DPI, at the cost of inheriting TCP congestion control and head-of-line blocking under severe packet loss.
+- **Warm Pool vs. TLS 1.3 0-RTT:** Rather than relying on replayable TLS 1.3 0-RTT early data, `xwall` maintains a small warm pool (`pool_size=2`) with uTLS TLS PSK resumption so new logical streams open in 1 RTT (`50.6 ms` at 50 ms RTT vs. `112.1 ms` cold).
+- **TLS-Terminating CDN / Reverse Proxy:** An intermediary (such as Cloudflare in `packet-up` mode) observes cleartext HTTP/2 paths, request timing, and `Cookie: _sid` metadata, as well as Go `x/net/http2` framing characteristics, while all application payloads and destination addresses remain E2E encrypted inside `Envelope` records.
+- **Active Probing & Decoy Discipline:** Any request with a missing/invalid `_sid` cookie, wrong path, expired timestamp, or replay receives a uniform `404` / decoy response before `HTTP 200 OK` is ever emitted. Always host a realistic static site in `decoy_root` (or Nginx).
+- **Cryptographic Caveats:** Data confidentiality and PQ key agreement follow CNSA 2.0 levels (`ML-KEM-1024`, 256-bit `PSK`, `HKDF-SHA384`, `AES-256-GCM`) hybridized with `X25519`. Static server authentication uses `X25519 + PSK` (not PQ signatures). Compromising the server's static private key `S_priv` allows passive correlation of the 4-byte masked `UserID` tag across handshakes.
+- **XDrop Operational Security:** Always provision separate least-privilege IAM keys for clients (no `ListBucket`, no `DeleteObject`) and configure a 1-day S3 Lifecycle Rule on the bucket prefix.
+
+---
+
+## Documentation
+
+- [Protocol Specification (EN)](docs/PROTOCOL.md) | [Спецификация протокола (RU)](docs/PROTOCOL.ru.md)
+- [Benchmarks & Charts (EN)](docs/BENCHMARKS.md) | [Бенчмарки и графики (RU)](docs/BENCHMARKS.ru.md)
+- [Changelog](CHANGELOG.md) · [Security Policy](SECURITY.md) · [Contributing](CONTRIBUTING.md)
+
+## License
+
+See [LICENSE](LICENSE).

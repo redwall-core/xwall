@@ -1,0 +1,25 @@
+{
+  "listen": "unix:/dev/shm/xwall.sock",
+  "transport": "h2c",
+  "path": "/v2/replace-with-random-path",
+  "split_path": "",
+  "decoy_root": "/var/www/decoy",
+  "decoy_url": "",
+  "private_key": "<base64url_32B_private_key>",
+  "users": [
+    {
+      "name": "alice",
+      "psk": "<base64url_32B_psk>"
+    },
+    {
+      "name": "bob",
+      "psk": "<base64url_32B_psk>"
+    }
+  ],
+  "stats_listen": "127.0.0.1:9090",
+  "api_listen": "127.0.0.1:9091",
+  "api_token": "<43-char_base64url_token_from_xwall_gentoken>",
+  "allow_private_targets": false,
+  "session_idle_timeout_sec": 300,
+  "max_memory_mb": 256
+}

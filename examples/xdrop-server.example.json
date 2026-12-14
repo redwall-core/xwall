@@ -1,0 +1,32 @@
+{
+  "transport": "xdrop",
+  "private_key": "REPLACE_WITH_XWALL_KEYGEN_PRIVATE_KEY",
+  "users": [
+    {
+      "name": "user1",
+      "psk": "REPLACE_WITH_XWALL_ADDUSER_PSK"
+    }
+  ],
+  "stats_listen": "127.0.0.1:9090",
+  "session_idle_timeout_sec": 300,
+  "max_memory_mb": 256,
+  "allow_private_targets": false,
+  "xdrop": {
+    "backend": "s3",
+    "endpoint": "https://storage.yandexcloud.net",
+    "region": "ru-central1",
+    "bucket": "example-bucket",
+    "prefix": "sync",
+    "access_key": "YOUR_ACCESS_KEY",
+    "secret_key": "YOUR_SECRET_KEY",
+    "path_style": false,
+    "fingerprint": "chrome",
+    "preset": "balanced",
+    "discovery_mode": "auto",
+    "poll_jitter_pct": 25,
+    "night_hours": "23:00-07:00",
+    "night_utc_offset": 3,
+    "night_scale": 3,
+    "max_rate_mbps": 0
+  }
+}

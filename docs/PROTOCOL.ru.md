@@ -1,0 +1,172 @@
+# xwall v2.0.0 — Нормативная спецификация протокола
+
+[English](PROTOCOL.md) | [Русский](PROTOCOL.ru.md)
+
+Настоящий документ является нормативной спецификацией проводного формата и поведения протокола **xwall v2.0.0**.
+
+---
+
+## 1. Слоистая архитектура
+
+`xwall` разделяет транспортный носитель, сквозную постквантовую криптографию и мультиплексирование потоков на три независимых слоя:
+
+1. **Носитель (`internal/carrier`):** Абстрактные пакетно-батчевые каналы `carrier.Link` с явным объявлением `Capabilities`: `Direction`, `MaxBatchBytes`, `CoalesceWindow`, `NativeKeepalive`, `AsyncStorage`.
+2. **E2E-криптография (`internal/crypto`):** Работает внутри потока носителя: предаутентификационный шлюз `Cookie: _sid`, взаимно аутентифицированное 3-сообщенное постквантовое рукопожатие, 2-фазный anti-replay кэш и zero-alloc AEAD-фрейминг `Envelope`.
+3. **Мультиплексор (`internal/mux` + `internal/wire`):** Объединяет один или несколько линков под 64-битным `SessionID`, распределяет 9 типов внутренних фреймов (`0x01..0x09`) по 3 полосам QoS, выполняет миграцию потоков с 0% потерь и ретрансляцию FullCone UDP-over-TCP.
+
+---
+
+## 2. Криптографическое рукопожатие и шлюз `_sid`
+
+### 2.1 Предаутентификация (`Cookie: _sid` и паддинг `_p`)
+
+До чтения `r.Body` и выдачи `HTTP 200 OK` сервер HTTP/2 проверяет per-IP token-bucket лимиты (`allowPreGate`, `maxPreGateBuckets = 16 384` бакета с агрегацией IPv6 `/64` и LRU-вытеснением) и аутентифицирует `Cookie: _sid`:
+
+- **Основной токен шлюза (`72 Б`, 96 символов raw base64url):**
+  `Ver(1 Б) || TS(8 Б BE) || PairID(11 Б) || EphPub(32 Б) || MaskedUID(4 Б) || HMAC-SHA384[:16]`
+  - `Ver` (`GateRole`): `0x02` (`GateRoleDefault`: `stream`, `split` и `xdrop` knock), `0x12` (`GateRolePacketUpGET`: `GET`-рукопожатие downlink в `packet-up`), `0x13` (`GateRolePacketUpPOST`: `POST`-рукопожатие `seq=0` uplink в `packet-up`; также выводит `UplinkID` и `macKey` через `HKDF-SHA384(gateKey, PairID)` с info `"xwall-v2-packetup-id"` / `"xwall-v2-packetup-mac"`).
+  - Привязан к `r.URL.Path` в окне `MaxClockSkew = 90 с`.
+  - Одноразовый (`gateUsed`, либо 1 GET + 1 POST в `split`/`packet-up`), до `2 048` активных записей на пользователя и `maxPreGateBuckets = 16 384` глобально.
+  - Сопровождается случайной padding-кукой `_p` (`16..96` символов) для скрытия фиксированной длины заголовка `Cookie`.
+- **Токен чанка `packet-up` (`40 Б`, 54 символа raw base64url):**
+  `UplinkID(16 Б) || Seq(8 Б BE) || HMAC-SHA384(macKey, UplinkID || Seq)[:16]`
+  Аутентифицирует каждый последующий конечный POST-чанк (`seq >= 1`) без повторения полного 72-байтного токена.
+- Любой сбой возвращает единообразный `404` / decoy-ответ (`decoy_root` / `decoy_url` / Nginx) без изменения состояния сервера.
+
+### 2.2 Ключевой материал и проверка энтропии
+
+- Статический ключ сервера: 32-байтный `X25519` (`S_priv`, `S_pub`).
+- Предварительный ключ: 256-битный (`32 Б`) `PSK` на пользователя (до `10 000` пользователей).
+- `validateKeyEntropy` отклоняет нулевые, вырожденные и слабоэнтропийные ключи при загрузке конфигурации и через Control API.
+- O(1) поиск пользователя: `UserID = SHA384("xwall-uid" || PSK)[:4]`, маскируется XOR-ом в `ClientNonce[28:32]` через `uid_mask = HKDF-SHA384(ikm = X25519(C_eph_priv, S_pub), salt = nil, info = "xwall-v2-uid-mask")[:4]`. Для неизвестных `UserID` выполняется холостая AEAD-проверка постоянной трудоёмкости.
+
+### 2.3 3-сообщенное постквантовое рукопожатие (`Ver = 0x02`)
+
+Примитивы: `X25519` (static + ephemeral) + `ML-KEM-1024` (`1 568 Б` EK/CT) + `256-bit PSK` + `SHA-384` / `HKDF-SHA384`.
+
+1. **`ClientInit` (`1 683..2 707 Б`):**
+   ```text
+   Ver(1) || CipherSuite(2) || CarrierMode(1) || SocketRole(1) ||
+   SessionID(8) || LinkID(4) || ClientNonce(32) || C_eph_pub(32) ||
+   MLKEM_EK(1568) || PadLen(2 BE, P in 0..1024) || RandomPad(P) || AuthBox(32)
+   ```
+   - `CipherSuite`: `0x1301` (`AES-128-GCM`), `0x1302` (`AES-256-GCM`, по умолчанию), `0x1303` (`ChaCha20-Poly1305`).
+   - `CarrierMode`: `0x01` (`h2-stream`), `0x02` (`h2-split` / `packet-up`), `0x03` (`memblob`), `0x04` (`blob-async` / XDrop).
+   - `SocketRole`: `0x00` (`Bidirectional`), `0x01` (`UplinkOnly`), `0x02` (`DownlinkOnly`).
+2. **`ServerResp` (`1 669..2 693 Б`):**
+   ```text
+   Ver(1) || CipherSuite(2) || ServerNonce(32) || S_eph_pub(32) ||
+   MLKEM_CT(1568) || PadLen(2 BE, P2 in 0..1024) || RandomPad(P2) || SrvBox(32)
+   ```
+   - `ikm = X25519(C_eph_priv, S_pub) || X25519(C_eph_priv, S_eph_pub) || ss_mlkem` (`96 Б`).
+   - `trFull = SHA384(ClientInit || ServerResp[0 : 1637+P2])` (`48 Б`).
+   - `salt = PSK(32 Б) || trFull(48 Б)` (`80 Б`).
+   - `HKDF-SHA384(ikm, salt)` выводит `c2s_key`, `s2c_key`, `cli_fin_key`, `srv_fin_key` (по `32 Б`).
+3. **`ClientConfirm` (`34..546 Б`):**
+   ```text
+   PadLen(2 BE, P3 in 0..512) || RandomPad(P3) || ConfirmBox(32)
+   ```
+   - Привязан к `trConfirm = SHA384(ClientInit || ServerResp)` с AEAD AAD `SHA384(trConfirm || PadLen(2 BE) || RandomPad(P3))`.
+
+### 2.4 2-фазный Anti-Replay кэш (`ReplayCache`)
+
+- **Фаза Pending:** `BeginPending` регистрирует эфемерный ключ и метку времени с монотонным счётчиком поколений. TTL: **`10 с`** для TCP/HTTP2 и **`35 с`** (`AsyncStoragePendingReplayTTL = 30 с + 5 с`) для `AsyncStorage`. Лимиты: `4 096` глобально / `128` на пользователя. При ошибке вызывается `AbortPending` с проверкой поколения.
+- **Фаза Committed:** Переход строго через fail-closed `Commit` после успешной проверки `ClientConfirm`. `ReplayTTL = 2 * MaxClockSkew + 60 с = 240 с` по монотонным часам с защитой от отката NTP. Лимиты: `65 536` глобально / `2 048` на пользователя (изолированные квоты).
+
+---
+
+## 3. Формат `Envelope` и внутренние фреймы
+
+### 3.1 `Envelope` (`EnvelopeOverhead = 26 Б`)
+
+```text
++----------+----------+-------------+------------------------------------------+
+| Type(1Б) | Flags(1Б)| BodyLen(4Б) | AEAD_Seal(FramesLen(4Б) || Frames || Pad)|
++----------+----------+-------------+------------------------------------------+
+  <------- 6-байтный AAD ---->        <------- BodyLen (вкл. 16Б Tag) ------->
+```
+
+- `Type`: `0x01` (`EnvelopeTypeData`) или `0x02` (`EnvelopeTypeCloseNotify`).
+- `Flags`: `0x00` для данных/дренажа линка; `0x01` (`EnvelopeFlagSessionClose`) в `EnvelopeTypeCloseNotify` сигнализирует о полном закрытии сессии клиентом.
+- Неявный 12-байтный AEAD nonce: `0x00000000 || uint64_be(SeqNum)` начиная с `1`.
+- Лимит записей на ключ: `AES-128-GCM` — `2^23` (клиентский drainer запускает ротацию на **`3/4 × 2^23`**, soft-drain на `2^23 - 32`, серверный `CloseNotify` на `7/8 × 2^23`); `AES-256-GCM` и `ChaCha20-Poly1305` — `2^32`.
+- Паддинг: `[0, 255] Б` через встроенный `ChaCha8` CSPRNG (`0 B/op`); для раннего шейпинга потока (первые `8 KiB`) — `[100, 1200] Б` (отключается при `AsyncStorage == true`).
+- `DefaultMaxBatchBytes = 16 384 Б` (`DefaultMaxFramesPerEnvelope = 16 358 Б`). `SealEnvelope` и `OpenEnvelope` работают с **`0 B/op, 0 allocs/op`**.
+
+### 3.2 Внутренние фреймы (`FrameHeaderLen = 7 Б`)
+
+`Type(1 Б) || StreamID(4 Б BE) || PayloadLen(2 Б BE) || Payload`
+
+| Код | Название | StreamID | Формат Payload |
+|---|---|---|---|
+| `0x01` | `OPEN_STREAM` | `> 0` | `AddrType(1) \|\| Addr \|\| Port(2 BE) \|\| InitialData` |
+| `0x02` | `STREAM_DATA` | `> 0` | `Offset(8 BE) \|\| Data` (`1..65 527 Б`; по умолч. `<= 16 330 Б`) |
+| `0x03` | `STREAM_ACK` | `> 0` | `AckOffset(8 BE)` |
+| `0x04` | `RESUME_STREAM` | `> 0` | `ResumeOffset(8 BE)` |
+| `0x05` | `CLOSE_STREAM` | `> 0` | `Reason(1)` |
+| `0x06` | `PING` | `0` | `TimestampNs(8 BE)` |
+| `0x07` | `PONG` | `0` | `TimestampNs(8 BE)` |
+| `0x08` | `UDP_DATA` | `FlowID > 0` | `AddrType(1) \|\| Addr \|\| Port(2 BE) \|\| Datagram` (`<= 8 192 Б`) |
+| `0x09` | `UDP_CLOSE` | `FlowID > 0` | `Reason(1)` |
+
+---
+
+## 4. Транспортные режимы
+
+### 4.1 `stream` (Полнодуплексный HTTP/2 gRPC)
+Один полнодуплексный `POST <path>` с `Content-Type: application/grpc`, `TE: trailers` и 5-байтным gRPC-префиксом (`0x00 || uint32_be(len)`). Работает за Nginx `grpc_pass` через `unix:/dev/shm/xwall.sock` (`h2c`) или встроенный TLS 1.3.
+
+### 4.2 `split` (Потоковый HTTP/2 GET + POST)
+Независимые от порядка прихода `GET <path>` (downlink) + потоковый `POST <split_path>` (uplink), связываемые 11-байтным `PairID`, с фреймингом `uint32_be(len) || payload`. Поддерживает асимметричный `downlink_addr` / `downlink_sni` / `downlink_tls_cert_sha256`.
+
+### 4.3 `packet-up` (Режим для буферизующих CDN / WAF)
+- Downlink: долгоживущий `GET <path>`.
+- Uplink: конечные `POST <split_path>` чанки (`max_each_post_bytes` по умолч. `256 KiB`, `packet_up_concurrency` по умолч. `2`); сервер отвечает **`204 No Content`** после приёма.
+- Серверный буфер переупорядочивания: ограниченный `8..16 MiB` на uplink.
+- Клиентская отказоустойчивость: таймаут чанка `packetUpPostTimeout = 6 с` с `forceCloseConn`, автоматический ретрай на транзиентных `5xx`, `429` (`Retry-After <= 1 с`) и `408` (до 3 попыток), а также бесшовный rollover соединения при `GOAWAY`.
+
+### 4.4 `XDrop` (Асинхронное облачное хранилище: `s3` / `gdrive`)
+- **Бэкенды:** Чистый Go AWS SigV4 (`s3`) и Google Drive API v3 (`gdrive`, OAuth2 refresh) поверх uTLS с опциональным domain fronting (`fronting_addr`/`fronting_port`) и раздельным пиннингом сертификатов (`tls_cert_sha256` + `token_tls_cert_sha256`).
+- **3-фазный автомат поллинга:**
+  - `Active`: опрос раз в `active_poll` (`200 мс` в `balanced`) с параллельной предвыборкой (`concurrency: 1..4`).
+  - `Wake`: экспоненциальный откат до `wake_max_poll` (`2.5 с` в `balanced`).
+  - `Sleep`: после `sleep_after` (`45 с`) сервер переходит на `sleep_poll` (`10 с`), умножаемый на `night_scale` (`1..6`) в окне `night_hours` (`night_utc_offset`). Все интервалы рандомизируются криптографическим процентным джиттером (`poll_jitter_pct`, по умолч. `25%`).
+- **Нулевой `LIST` на data plane и адаптивное обнаружение:**
+  - Активные линки используют детерминированные ключи (`<prefix>/u/<userTag>/<linkID>/{c2s,s2c}/%012d`) — **`0 LIST` на плоскости данных**.
+  - Обнаружение knock-объектов (`discovery_mode: "auto"`): прямой `GET <prefix>/k/<userTag>` (`0 LIST`) при `<= 10` пользователях; автоматическое переключение на 1 `ListObjectsV2` за цикл при `> 10` пользователях.
+  - Клиентские IAM-ключи обходятся без `s3:ListBucket` и `s3:DeleteObject`; ответ S3 `403 AccessDenied` на `GET` несуществующего `s2c`-ключа корректно трактуется как `not-found`, тогда как `403` на `PUT` остаётся фатальной ошибкой.
+- **Анти-abuse защита бакета, 2-эшелонная очистка и контроль полосы:**
+  - **Проверка размера до скачивания (`ErrObjectTooLarge`):** `S3Backend.Get` отклоняет объекты с `Content-Length > SegmentBytes` до чтения тела (и дополнительно ограничивает чтение через `io.LimitReader(maxBytes+1)`); `GDriveBackend.Get` проверяет метаданные `size > SegmentBytes` до скачивания `alt=media` (плюс `Content-Length` и `io.LimitReader`).
+  - **Немедленное удаление мусора и битых объектов:** При `ErrObjectTooLarge`, невалидных/потреблённых `knock`-объектах или чужих ключах в `k/` (в режиме `LIST`) сервер немедленно удаляет объект (`deleteKnockImmediate` / `onDelete`) и закрывает линк при oversized `c2s`. При ошибке серверного `PUT` для `s2c` потенциально записанный in-flight объект ставится на удаление через `onDelete`.
+  - **Эшелон 1:** Серверный пакетный `DeleteObjects` с обязательным заголовком `Content-MD5` удаляет обработанные `c2s` и устаревшие `s2c` сегменты с ограниченной очередью повторных попыток `flushDeletes` (`maxDeletePending = 4096`, `maxDeleteRetries = 6`).
+  - **Эшелон 2:** 1-дневное S3 Lifecycle Rule на префиксе бакета.
+  - **Защита транспорта и контроль полосы:** В `S3Backend` и `GDriveBackend` отключены авто-редиректы (`CheckRedirect` возвращает `http.ErrUseLastResponse`); `S3Backend.Put` выполняет до 3 попыток при транзиентных сбоях; опциональный token-bucket `max_rate_mbps` (`0..1000`) ограничивает скорость исходящих `PUT` с авто-клампингом `segment_bytes`.
+
+---
+
+## 5. Мультиплексор, 3-уровневый QoS, отказоустойчивость и безопасность
+
+### 5.1 Строгий 3-уровневый планировщик (`schedQueue`)
+Лимит на линк: `maxQueuedFrames = 2 048` (`maxQueuedLane0Frames = 1 024`, `maxQueuedLane1Frames = 1 024`; для пассивных non-fatal ответов применяется запас `nonFatalQueueHeadroom = 64`):
+- **Lane 0 (Control):** `STREAM_ACK`, `OPEN_STREAM`, `RESUME_STREAM`, `CLOSE_STREAM`, `PING`, `PONG`, `UDP_CLOSE` и принудительные ретрансмиссии `< 512 Б`. Резервирует **`128`** слотов (`lane0ReservedSlots = 128`) и учитывается отдельно в `controlRingBytes` с выделенным бюджетом `max(4 MiB, maxMemoryBytes / 4)` (лимит на пользователя `max(1 MiB, maxMemoryBytes / 8)`), исключая голодание управляющих сигналов при насыщении bulk-трафиком.
+- **Lane 1 (Realtime):** Короткий TCP `STREAM_DATA` (`< 512 Б`, `lane1TCP` до `768` = `limitL1 - maxQueuedUDPFrames`) и квотированный `UDP_DATA` (`lane1UDP` до `maxQueuedUDPFrames = 256`, квота UDP `max(maxBatchBytes/2, 1500)` на батч, `maxUDPFramesPerFairBatch = 8` при наличии короткого TCP). При `killLink` невыгруженные UDP-фреймы спасаются (salvage) на живой линк.
+- **Lane 2 (Bulk):** Объёмный TCP `STREAM_DATA` (`>= 512 Б`, ограничен `1 536` слотами за счёт `lane01ReservedSlots = 512`).
+
+### 5.2 Адаптация под `AsyncStorage`
+При `caps.AsyncStorage == true`:
+- Ранний шейпинг потоков отключается.
+- Коалесцинг `STREAM_ACK` объединяет подтверждения каждые **`256 KiB`** или **`250 мс`**.
+- Минимальный таймаут зависания повышается до `defaultAsyncMinStallTimeout = 15 с`, а дедлайн рукопожатия — до `AsyncStorageHandshakeTTL = 30 с`.
+
+### 5.3 Watchdog, Drainer, Tombstones и SSRF
+- **Watchdog:** Различает штатный backpressure TCP/H2 (медленные каналы или паузы чтения получателя) и мёртвые/замороженные соединения за счёт активного пробирования через HTTP/2 `PING` (`carrier.Pinger`, таймаут `1.2–2 с` — нижняя граница `1 200 мс` из `adaptiveBlackholeProbeTimeout` и верхний предел `2 с` в `probeTxLink`; при явной настройке `FrozenSocketSilence` допускаются меньшие значения вплоть до `200 мс`) в дополнение к E2E `FramePing`. На линке с поддержкой `Pinger` успешный HTTP/2 `PING` ACK продлевает активные TX-окна (`firstUnackedWriteNs` и `writeInFlightSinceNs`), тогда как таймаут или ошибка `PING` немедленно завершает линк (`killLink`) и бесшовно мигрирует потоки через `RESUME_STREAM` (восстановление `< 5 с` при 16-KiB заморозке). Лимит продлений (`maxTxH2PingDeferrals = 12` подряд без E2E RX-прогресса) применяется строго на ветке `unackedWrite` при отсутствии заблокированной записи (`isWriteInFlight == false && writeInFlightSinceNs == 0`), чтобы мёртвый бэкенд за живым edge-прокси всё равно выявлялся; на пути активного `writeInFlightSinceNs` (`asymmetricSendStallTimeout = 5 с`, `isWriteInFlight == true`) или пока `writeInFlightSinceNs != 0`, успешные `PING` ACK продолжают продлевать окно ожидания, а общая длительность записи ограничена `linkWriteTimeout` (`30 с`). Свежие кадры `STREAM_ACK`/`FramePong` всегда сбрасывают `firstUnackedWriteNs`. Защита от ложного закрытия при длительной паузе чтения приложения гарантируется на носителях с поддержкой `carrier.Pinger` (все продакшн-режимы HTTP/2); для абстрактных/тестовых носителей без `carrier.Pinger` полная остановка чтения сокета `> 2.5 с` неотличима от замороженного TCP-соединения и штатно вызывает бесшовную миграцию потока без потери данных. В асимметричном `packet-up` (`upSameAsDn == false`) метод `Pinger.Ping` параллельно проверяет и `upConn`, и `dnConn` (а `packetUpPostTimeout = 6 с` с `forceCloseConn` независимо выявляет мёртвый uplink за `< 10 с`). Замолчавшие после миграции линки помечаются `suspectFrozen` и оперативно проверяются.
+- **Drainer:** Проактивно ротирует линки с джиттером и при достижении **`3/4 × 2^23`** записей на клиенте для `AES-128-GCM` (soft-drain на `2^23 - 32`, серверный `CloseNotify` на `7/8 × 2^23`); сворачивает простаивающий пул по `idle_pool_timeout`.
+- **Надгробия закрытых сессий и UDP-потоков (`closedSessions` / `closedUDPFlows`):** `closedSessions` блокирует повторное прикрепление запоздалых линков после `Session.Close`, срабатывания `reaper` или `KickUser`; `closedUDPFlows` (TTL `30 с`, лимит `4096`) не допускает воскрешения закрытых UDP-потоков запоздалыми пакетами.
+- **Pre-KEM квотирование сессий (`SetUserQuotaChecker`):** Проверяет лимит активных сессий пользователя до декапсуляции ML-KEM-1024, защищая CPU от перегрузки.
+- **Singleflight инициализация сессии:** В `xwallclient` сериализует холодный запуск с таймаутами по типу транспорта: `15 с` для `h2` и `45 с` для `xdrop`.
+- **SSRF-защита (`allow_private_targets: false`):** Блокирует loopback, RFC1918, link-local/metadata (`168.63.129.16/32`), CGNAT, benchmark, `0.0.0.0/8`, `240.0.0.0/4`, хосты `decoy_url` и расширенные IPv6-префиксы, включая явный запрет **`::ffff:0:0:0/96`** для TCP и UDP (а также для пользовательских диалеров через `wrapSafeCustomDial`).
+
+### 5.4 Иерархия блокировок
+Строгий порядок (инверсия запрещена):
+`ServerRegistry.mu -> Session.mu -> Stream.mu -> schedQueue.mu`
+Листовые мьютексы: `Session.retxMu`, `linkConn.rttMu`, `UDPFlow.rxMu`.

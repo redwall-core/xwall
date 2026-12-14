@@ -1,0 +1,138 @@
+package h2
+
+import (
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"sync"
+
+	"github.com/redwall-core/xwall/v2/internal/carrier"
+)
+
+const (
+	// maxCarrierMessageBytes caps a single length-prefixed HTTP/2 message to
+	// guard against malformed or adversarial length headers (64 KiB).
+	maxCarrierMessageBytes = 64 << 10
+	// coalesceFrameBufSize holds a standard 16 KiB batch plus its 5-byte header.
+	coalesceFrameBufSize = 16400
+)
+
+var (
+	frameBufPool = sync.Pool{
+		New: func() any { return new([coalesceFrameBufSize]byte) },
+	}
+	hdrBufPool = sync.Pool{
+		New: func() any { return new([5]byte) },
+	}
+)
+
+var (
+	// ErrMessageTooLarge is returned when an incoming HTTP/2 framing header
+	// exceeds maxCarrierMessageBytes or the caller destination buffer.
+	ErrMessageTooLarge = errors.New("xwall h2: framed message exceeds buffer limit")
+	// ErrInvalidFrame is returned when a gRPC frame uses an unexpected flag byte.
+	ErrInvalidFrame = errors.New("xwall h2: invalid frame compression flag")
+)
+
+// writeMessage writes one length-prefixed batch to w and flushes if flusher is
+// non-nil. When grpcPrefix is true it writes the 5-byte gRPC header
+// (0x00 || uint32_be(len)); otherwise it writes the 4-byte uint32_be(len)
+// header used in split mode. Payloads up to 16 KiB are assembled into a pooled
+// buffer to emit a single HTTP/2 DATA frame without heap allocation.
+func writeMessage(w io.Writer, flusher http.Flusher, grpcPrefix bool, payload []byte) error {
+	if len(payload) > maxCarrierMessageBytes {
+		return ErrMessageTooLarge
+	}
+	hdrLen := 4
+	if grpcPrefix {
+		hdrLen = 5
+	}
+	buf := frameBufPool.Get().(*[coalesceFrameBufSize]byte)
+	defer frameBufPool.Put(buf)
+
+	if grpcPrefix {
+		buf[0] = 0x00
+		binary.BigEndian.PutUint32(buf[1:5], uint32(len(payload))) // #nosec G115 -- len(payload) <= maxCarrierMessageBytes
+	} else {
+		binary.BigEndian.PutUint32(buf[0:4], uint32(len(payload))) // #nosec G115 -- len(payload) <= maxCarrierMessageBytes
+	}
+
+	// Coalesce up to 16 KiB + header into one Write call so http2 sends a
+	// single DATA frame rather than splitting header and body.
+	if hdrLen+len(payload) <= len(buf) {
+		copy(buf[hdrLen:hdrLen+len(payload)], payload)
+		if err := writeFull(w, buf[:hdrLen+len(payload)]); err != nil {
+			return err
+		}
+	} else {
+		if err := writeFull(w, buf[:hdrLen]); err != nil {
+			return err
+		}
+		if err := writeFull(w, payload); err != nil {
+			return err
+		}
+	}
+	if flusher != nil {
+		flusher.Flush()
+	}
+	return nil
+}
+
+// readMessage reads one length-prefixed batch from r into dst.
+func readMessage(r io.Reader, grpcPrefix bool, dst []byte) (int, error) {
+	hdrLen := 4
+	if grpcPrefix {
+		hdrLen = 5
+	}
+	hdr := hdrBufPool.Get().(*[5]byte)
+	defer hdrBufPool.Put(hdr)
+
+	if _, err := io.ReadFull(r, hdr[:hdrLen]); err != nil {
+		return 0, err
+	}
+	var msgLen uint32
+	if grpcPrefix {
+		if hdr[0] != 0x00 {
+			return 0, fmt.Errorf("%w: 0x%02x", ErrInvalidFrame, hdr[0])
+		}
+		msgLen = binary.BigEndian.Uint32(hdr[1:5])
+	} else {
+		msgLen = binary.BigEndian.Uint32(hdr[0:4])
+	}
+	if msgLen > maxCarrierMessageBytes {
+		return 0, ErrMessageTooLarge
+	}
+	if int(msgLen) > len(dst) {
+		if drained, derr := io.CopyN(io.Discard, r, int64(msgLen)); derr != nil {
+			if errors.Is(derr, io.EOF) {
+				return 0, fmt.Errorf("%w: drained %d/%d bytes", io.ErrUnexpectedEOF, drained, msgLen)
+			}
+			return 0, derr
+		}
+		return 0, fmt.Errorf("%w: need %d, have %d", carrier.ErrShortBuffer, msgLen, len(dst))
+	}
+	n := int(msgLen)
+	if n == 0 {
+		return 0, nil
+	}
+	if _, err := io.ReadFull(r, dst[:n]); err != nil {
+		return 0, err
+	}
+	return n, nil
+}
+
+func writeFull(w io.Writer, b []byte) error {
+	for len(b) > 0 {
+		n, err := w.Write(b)
+		if err != nil {
+			return err
+		}
+		if n <= 0 {
+			return io.ErrShortWrite
+		}
+		b = b[n:]
+	}
+	return nil
+}

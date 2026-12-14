@@ -1,0 +1,679 @@
+// Command xwall is the CLI entrypoint of the Red Wall transport (v2.0.0):
+//
+//	xwall keygen                  generate a server keypair and PSK
+//	xwall gentoken                generate a 32-byte Control API Bearer token
+//	xwall adduser [name]          generate a named user PSK block and URI
+//	xwall server -c server.json   run a server endpoint
+//	xwall client -c client.json   run a client endpoint
+//	xwall client -u xwall://...   run a client from a share URI
+//	xwall version                 print build version metadata
+package main
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"log"
+	"net"
+	"net/http"
+	"net/netip"
+	"net/url"
+	"os"
+	"os/signal"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/redwall-core/xwall/v2/internal/carrier"
+	"github.com/redwall-core/xwall/v2/internal/carrier/h2"
+	"github.com/redwall-core/xwall/v2/internal/carrier/xdrop"
+	"github.com/redwall-core/xwall/v2/internal/config"
+	"github.com/redwall-core/xwall/v2/internal/crypto"
+	"github.com/redwall-core/xwall/v2/internal/mux"
+	"github.com/redwall-core/xwall/v2/internal/proxy"
+)
+
+const shutdownTimeout = 5 * time.Second
+
+// usage is printed on incorrect invocation.
+const usage = `xwall — Red Wall HTTP/2 + E2E PQ transport (v2.0.0)
+
+Usage:
+  xwall keygen                               Generate X25519 server keypair and PSK
+  xwall gentoken                             Generate a 32-byte Control API Bearer token
+  xwall adduser [name]                       Generate user PSK JSON block and URI template
+  xwall server -c server.json                Run server endpoint
+  xwall client -c client.json [-l addr]      Run client endpoint from JSON config
+  xwall client -u "xwall://..." [-l addr]    Run client endpoint from share URI
+  xwall version                              Print build version information
+`
+
+// Build metadata stamped via -ldflags "-X main.version=..." at release time;
+// the defaults identify development builds.
+var (
+	version   = "dev"
+	commit    = "none"
+	buildDate = "unknown"
+)
+
+func main() {
+	os.Exit(run(os.Args[1:]))
+}
+
+// run dispatches subcommands and returns the process exit code so main
+// stays trivially testable.
+func run(args []string) int {
+	if len(args) == 0 {
+		fmt.Fprint(os.Stderr, usage)
+		return 2
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	var err error
+	switch args[0] {
+	case "keygen":
+		err = runKeygen(args[1:])
+	case "gentoken":
+		err = runGenToken(args[1:])
+	case "adduser":
+		err = runAddUser(args[1:])
+	case "version", "-version", "--version":
+		fmt.Printf("xwall %s (commit %s, built %s)\n", version, commit, buildDate)
+	case "server":
+		err = runServer(ctx, args[1:])
+	case "client":
+		err = runClient(ctx, args[1:])
+	default:
+		fmt.Fprint(os.Stderr, usage)
+		return 2
+	}
+	if err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		fmt.Fprintf(os.Stderr, "xwall: %v\n", err)
+		return 1
+	}
+	return 0
+}
+
+// runKeygen prints a fresh server keypair and pre-shared key encoded as raw
+// base64url, matching the server.json and xwall:// formats.
+func runKeygen(args []string) error {
+	if len(args) > 0 {
+		return fmt.Errorf("keygen accepts no arguments")
+	}
+	priv, pub, err := crypto.GenerateServerKeypair()
+	if err != nil {
+		return err
+	}
+	psk, err := crypto.GeneratePSK()
+	if err != nil {
+		return err
+	}
+	enc := base64.RawURLEncoding
+	fmt.Printf("private_key: %s\n", enc.EncodeToString(priv))
+	fmt.Printf("public_key:  %s\n", enc.EncodeToString(pub))
+	fmt.Printf("psk:         %s\n", enc.EncodeToString(psk[:]))
+	return nil
+}
+
+// runGenToken generates a fresh 32-byte random Bearer token for api_token and
+// prints it in raw base64url (43 characters).
+func runGenToken(args []string) error {
+	if len(args) > 0 {
+		return fmt.Errorf("gentoken accepts no arguments")
+	}
+	var tok [32]byte
+	if _, err := rand.Read(tok[:]); err != nil {
+		return fmt.Errorf("generate token: %w", err)
+	}
+	fmt.Println(base64.RawURLEncoding.EncodeToString(tok[:]))
+	return nil
+}
+
+// runAddUser generates a fresh PSK for a named user and prints a ready-to-paste
+// server.json user entry alongside an example xwall:// share URI.
+func runAddUser(args []string) error {
+	if len(args) > 1 {
+		return errors.New("adduser accepts at most one [name] argument")
+	}
+	name := "user1"
+	if len(args) == 1 && args[0] != "" {
+		name = args[0]
+	}
+	if err := config.ValidateUserName(name); err != nil {
+		return err
+	}
+	psk, err := crypto.GeneratePSK()
+	if err != nil {
+		return err
+	}
+	pskB64 := base64.RawURLEncoding.EncodeToString(psk[:])
+	entry := struct {
+		Name string `json:"name"`
+		PSK  string `json:"psk"`
+	}{
+		Name: name,
+		PSK:  pskB64,
+	}
+	rawJSON, err := json.MarshalIndent(entry, "", "  ")
+	if err != nil {
+		return err
+	}
+	fmt.Printf("%s\n\nURI example:\nxwall://%s@<host>:443?pbk=<server_pub_key>&sni=<domain>&path=<secret_path>#%s\n", rawJSON, pskB64, name)
+	return nil
+}
+
+// runServer starts the HTTP/2 (h2c or tls) carrier server, Control API / stats
+// endpoints, and gracefully drains on ctx cancellation.
+func runServer(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("server", flag.ContinueOnError)
+	cfgPath := fs.String("c", "", "path to server JSON configuration")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *cfgPath == "" || fs.NArg() != 0 {
+		return errors.New("server requires -c <server.json>")
+	}
+
+	cfg, err := config.LoadServerConfig(*cfgPath)
+	if err != nil {
+		return err
+	}
+	srvCtx, err := crypto.NewServerContextWithUsers(cfg.PrivateKeyBytes[:], cfg.UserCredentials)
+	if err != nil {
+		return err
+	}
+	defer srvCtx.ClearKeys()
+	clear(cfg.PrivateKeyBytes[:])
+	clear(cfg.PSKBytes[:])
+	for i := range cfg.UserCredentials {
+		clear(cfg.UserCredentials[i].PSK[:])
+	}
+
+	runCtx, cancelRun := context.WithCancel(ctx)
+	defer cancelRun()
+
+	maxMemMB := cfg.EffectiveMaxMemoryMB()
+	if maxMemMB == 0 {
+		maxMemMB = -1 // explicit 0 in server.json disables the ring memory budget
+	}
+	decoyTarget := ""
+	if cfg.DecoyURL != "" {
+		if u, uerr := url.Parse(cfg.DecoyURL); uerr == nil && u.Host != "" {
+			decoyTarget = u.Host
+		}
+	}
+	registry := mux.NewServerRegistry(runCtx, mux.ServerConfig{
+		Accept:      proxy.NewOutboundHandlerWithConfig(runCtx, decoyTarget, cfg.AllowPrivateTargets),
+		AcceptUDP:   proxy.NewUDPOutboundHandlerWithConfig(runCtx, decoyTarget, cfg.AllowPrivateTargets),
+		IdleTimeout: time.Duration(cfg.SessionIdleTimeoutSec) * time.Second,
+		MaxMemoryMB: maxMemMB,
+		UserAllowed: srvCtx.IsCredentialActive,
+	})
+	registry.RegisterUsers(cfg.UserNames())
+	srvCtx.SetUserQuotaChecker(registry.CheckSessionQuota)
+
+	var (
+		h2Srv   *h2.Server
+		xdropLn *xdrop.ServerListener
+	)
+	if cfg.Transport == "xdrop" {
+		bCfg := cfg.XDrop.ToBackendConfig()
+		if xdrop.ResolveDiscoveryMode(cfg.XDrop.DiscoveryMode, len(cfg.UserCredentials)) == xdrop.DiscoveryGet {
+			bCfg.S3.Allow403NotFound = true
+		}
+		backend, berr := xdrop.NewBackend(bCfg)
+		if berr != nil {
+			cancelRun()
+			_ = registry.Close()
+			return berr
+		}
+		xdropLn, err = xdrop.NewServerListener(xdrop.ServerConfig{
+			Config:    cfg.XDrop.ToXDropConfig(),
+			Backend:   backend,
+			ServerCtx: srvCtx,
+		})
+		if err != nil {
+			cancelRun()
+			_ = backend.Close()
+			_ = registry.Close()
+			return err
+		}
+	} else {
+		h2Srv, err = h2.NewServer(buildServerH2Config(cfg, srvCtx, func(link carrier.Link, peer *crypto.PeerInfo, sealer *crypto.Sealer, opener *crypto.Opener) error {
+			return registry.AttachLink(link, sealer, opener, peer)
+		}))
+		if err != nil {
+			cancelRun()
+			_ = registry.Close()
+			return err
+		}
+	}
+
+	closeCarrier := func() {
+		if h2Srv != nil {
+			_ = h2Srv.Close()
+		}
+		if xdropLn != nil {
+			_ = xdropLn.Close()
+		}
+	}
+
+	adminMu := &sync.Mutex{}
+	startSIGHUPReloader(runCtx, *cfgPath, cfg, srvCtx, registry, h2Srv, adminMu)
+
+	var lc net.ListenConfig
+	lc.KeepAlive = -1
+	lc.SetMultipathTCP(false)
+
+	var statsSrv *http.Server
+	if cfg.StatsListen != "" {
+		statsLn, serr := lc.Listen(ctx, "tcp", cfg.StatsListen)
+		if serr != nil {
+			cancelRun()
+			closeCarrier()
+			_ = registry.Close()
+			return fmt.Errorf("listen stats %s: %w", cfg.StatsListen, serr)
+		}
+		statsSrv = newStatsHTTPServer(registry)
+		log.Printf("xwall stats endpoint listening on http://%s/stats", statsLn.Addr())
+		go func() {
+			if herr := statsSrv.Serve(statsLn); herr != nil && !errors.Is(herr, http.ErrServerClosed) && runCtx.Err() == nil {
+				log.Printf("xwall stats server error: %v", herr)
+			}
+		}()
+	}
+
+	var apiSrv *http.Server
+	if cfg.APIListen != "" {
+		apiLn, aerr := lc.Listen(ctx, "tcp", cfg.APIListen)
+		if aerr != nil {
+			cancelRun()
+			closeCarrier()
+			if statsSrv != nil {
+				shutCtx, cancelShut := context.WithTimeout(context.Background(), shutdownTimeout)
+				_ = statsSrv.Shutdown(shutCtx)
+				cancelShut()
+			}
+			_ = registry.Close()
+			return fmt.Errorf("listen api %s: %w", cfg.APIListen, aerr)
+		}
+		apiSrv = newControlAPIHTTPServer(srvCtx, registry, cfg.APIToken, adminMu)
+		log.Printf("xwall control API listening on http://%s/api/v1/", apiLn.Addr())
+		go func() {
+			if herr := apiSrv.Serve(apiLn); herr != nil && !errors.Is(herr, http.ErrServerClosed) && runCtx.Err() == nil {
+				log.Printf("xwall control API error: %v", herr)
+			}
+		}()
+	}
+
+	if xdropLn != nil {
+		log.Printf("xwall v2 server starting (transport=xdrop, backend=%s, prefix=%s)", cfg.XDrop.Backend, cfg.XDrop.Prefix)
+	} else {
+		log.Printf("xwall v2 server starting on %s (transport=%s, path=%s)", cfg.Listen, cfg.Transport, cfg.Path)
+	}
+	errCh := make(chan error, 1)
+	go func() {
+		defer close(errCh)
+		var serr error
+		if xdropLn != nil {
+			serr = serveXDropListener(runCtx, xdropLn, srvCtx, registry)
+		} else {
+			serr = h2Srv.Start(runCtx)
+		}
+		if serr != nil && runCtx.Err() == nil {
+			errCh <- serr
+		}
+	}()
+
+	var runErr error
+	select {
+	case <-ctx.Done():
+	case runErr = <-errCh:
+	}
+	cancelRun()
+
+	log.Printf("xwall server shutting down")
+	closeCarrier()
+	if statsSrv != nil {
+		shutCtx, cancelShut := context.WithTimeout(context.Background(), shutdownTimeout)
+		_ = statsSrv.Shutdown(shutCtx)
+		cancelShut()
+	}
+	if apiSrv != nil {
+		shutCtx, cancelShut := context.WithTimeout(context.Background(), shutdownTimeout)
+		_ = apiSrv.Shutdown(shutCtx)
+		cancelShut()
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		_ = registry.Close()
+		done <- <-errCh
+	}()
+	select {
+	case serr := <-done:
+		if serr != nil && runErr == nil {
+			runErr = serr
+		}
+	case <-time.After(shutdownTimeout):
+		log.Printf("xwall server shutdown timed out after %s", shutdownTimeout)
+	}
+	return runErr
+}
+
+// runClient starts the pooled mux session over HTTP/2 + uTLS and the local
+// SOCKS5/HTTP CONNECT proxy, draining gracefully on ctx cancellation.
+func runClient(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("client", flag.ContinueOnError)
+	cfgPath := fs.String("c", "", "path to client JSON configuration")
+	uriStr := fs.String("u", "", "xwall:// share URI")
+	listenOverride := fs.String("l", "", "override local SOCKS5/HTTP CONNECT listen address")
+	bindOverride := fs.String("bind", "", "optional local source IP to bind outbound sockets")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if (*cfgPath == "" && *uriStr == "") || (*cfgPath != "" && *uriStr != "") || fs.NArg() != 0 {
+		return errors.New("client requires exactly one of -c <client.json> or -u <xwall://...>")
+	}
+
+	var cfg *config.ClientConfig
+	var err error
+	if *uriStr != "" {
+		cfg, _, err = config.ParseURI(*uriStr)
+		if err != nil {
+			return err
+		}
+	} else {
+		cfg, err = config.LoadClientConfig(*cfgPath)
+		if err != nil {
+			return err
+		}
+	}
+	if *listenOverride != "" {
+		cfg.Socks5Listen = *listenOverride
+	}
+	if *bindOverride != "" {
+		cfg.BindAddr = *bindOverride
+	}
+	if *listenOverride != "" || *bindOverride != "" {
+		if verr := cfg.Validate(); verr != nil {
+			return verr
+		}
+	}
+
+	sid, err := crypto.GenerateSessionID()
+	if err != nil {
+		return err
+	}
+	var tr carrier.Transport
+	if cfg.IsXDrop() {
+		bCfg := cfg.XDrop.ToBackendConfig()
+		bCfg.S3.Allow403NotFound = true
+		if bCfg.S3.BindAddr == "" {
+			bCfg.S3.BindAddr = cfg.BindAddr
+		}
+		if bCfg.GDrive.BindAddr == "" {
+			bCfg.GDrive.BindAddr = cfg.BindAddr
+		}
+		backend, berr := xdrop.NewBackend(bCfg)
+		if berr != nil {
+			return berr
+		}
+		tr, err = xdrop.NewClientTransport(xdrop.ClientConfig{
+			Config:       cfg.XDrop.ToXDropConfig(),
+			Backend:      backend,
+			ServerPubKey: cfg.ServerPubKeyBytes[:],
+			PSK:          cfg.PSKBytes[:],
+		})
+		if err != nil {
+			_ = backend.Close()
+			return err
+		}
+	} else {
+		tr, err = h2.NewClientTransport(buildClientH2Config(cfg))
+		if err != nil {
+			return err
+		}
+	}
+
+	idlePoolTimeout := cfg.IdlePoolTimeoutDuration
+	if idlePoolTimeout == 0 {
+		idlePoolTimeout = -1 // explicit "0s" disables idle pool scale-down
+	}
+	var startTimeout time.Duration
+	if cfg.IsXDrop() {
+		startTimeout = 45 * time.Second
+	}
+	sess, err := mux.NewClientSession(ctx, mux.ClientConfig{
+		Dial: proxy.NewLinkDialer(
+			tr,
+			cfg.ServerPubKeyBytes[:],
+			cfg.PSKBytes[:],
+			sid,
+			cfg.CarrierMode(),
+			cfg.CipherSuite,
+		),
+		SessionID:       sid,
+		PoolSize:        cfg.PoolSize,
+		StartTimeout:    startTimeout,
+		Split:           false,
+		IdlePoolTimeout: idlePoolTimeout,
+	})
+	if err != nil {
+		_ = tr.Close()
+		return err
+	}
+	if err := sess.Start(); err != nil {
+		_ = sess.Close()
+		_ = tr.Close()
+		return err
+	}
+
+	if !isLoopbackListenAddr(cfg.Socks5Listen) {
+		log.Printf("WARNING: socks5_listen %s is bound to a non-loopback address without authentication", cfg.Socks5Listen)
+	}
+	if cfg.IsXDrop() {
+		log.Printf("xwall v2 client listening on %s (transport=xdrop backend=%s preset=%s pool=%d)",
+			cfg.Socks5Listen, cfg.XDrop.Backend, cfg.XDrop.Preset, cfg.PoolSize)
+	} else {
+		log.Printf("xwall v2 client listening on %s -> %s (mode=%s fp=%s pool=%d h2_streams=%d)",
+			cfg.Socks5Listen, cfg.ServerAddr, cfg.H2Mode, cfg.Fingerprint, cfg.PoolSize, cfg.H2Streams)
+	}
+
+	proxyCtx, cancelProxy := context.WithCancel(ctx)
+	defer cancelProxy()
+
+	serveErrCh := make(chan error, 1)
+	go func() {
+		serveErrCh <- proxy.ListenAndServe(proxyCtx, cfg.Socks5Listen, sess)
+	}()
+
+	var runErr error
+	select {
+	case <-ctx.Done():
+	case runErr = <-serveErrCh:
+		cancelProxy()
+	}
+
+	log.Printf("xwall client shutting down")
+	cancelProxy()
+
+	done := make(chan struct{})
+	go func() {
+		_ = sess.Close()
+		_ = tr.Close()
+		if runErr == nil {
+			if serr := <-serveErrCh; serr != nil && ctx.Err() == nil {
+				log.Printf("xwall client proxy stopped: %v", serr)
+			}
+		}
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(shutdownTimeout):
+		log.Printf("xwall client shutdown timed out after %s", shutdownTimeout)
+	}
+	return runErr
+}
+
+func serveXDropListener(ctx context.Context, ln *xdrop.ServerListener, srvCtx *crypto.ServerContext, registry *mux.ServerRegistry) error {
+	for {
+		lnk, err := ln.AcceptLink(ctx)
+		if err != nil {
+			if errors.Is(err, carrier.ErrListenerClosed) || ctx.Err() != nil {
+				return nil //nolint:nilerr // graceful shutdown on listener close or context cancellation
+			}
+			return err
+		}
+		go func(l carrier.Link) {
+			hsCtx, cancel := context.WithTimeout(ctx, crypto.AsyncStorageHandshakeTTL)
+			peer, sealer, opener, herr := crypto.ServerHandshakeLink(hsCtx, l, srvCtx)
+			cancel()
+			if herr != nil {
+				_ = l.Close()
+				return
+			}
+			if peer.Mode != crypto.CarrierBlobAsync || peer.Role != crypto.RoleBidirectional {
+				peer.ClearKeys()
+				sealer.ClearKeys()
+				opener.ClearKeys()
+				_ = l.Close()
+				return
+			}
+			if aerr := registry.AttachLink(l, sealer, opener, peer); aerr != nil {
+				peer.ClearKeys()
+				sealer.ClearKeys()
+				opener.ClearKeys()
+				_ = l.Close()
+			}
+		}(lnk)
+	}
+}
+
+func buildServerH2Config(
+	cfg *config.ServerConfig,
+	srvCtx *crypto.ServerContext,
+	onLink func(link carrier.Link, peer *crypto.PeerInfo, sealer *crypto.Sealer, opener *crypto.Opener) error,
+) h2.ServerConfig {
+	return h2.ServerConfig{
+		Listen:               cfg.Listen,
+		Transport:            cfg.Transport,
+		Path:                 cfg.Path,
+		SplitPath:            cfg.SplitPath,
+		TLSCert:              cfg.TLSCert,
+		TLSKey:               cfg.TLSKey,
+		DecoyRoot:            cfg.DecoyRoot,
+		DecoyURL:             cfg.DecoyURL,
+		SrvCtx:               srvCtx,
+		OnLink:               onLink,
+		SplitH1EarlyResponse: cfg.SplitH1EarlyResponse,
+		TrustProxyHeaders:    cfg.TrustProxyHeaders,
+		AllowPrivateTargets:  cfg.AllowPrivateTargets,
+	}
+}
+
+func buildClientH2Config(cfg *config.ClientConfig) h2.ClientConfig {
+	return h2.ClientConfig{
+		ServerAddr:            cfg.ServerAddr,
+		DownlinkAddr:          cfg.DownlinkAddr,
+		DownlinkSNI:           cfg.DownlinkSNI,
+		ServerPubKey:          cfg.ServerPubKeyBytes[:],
+		PSK:                   cfg.PSKBytes[:],
+		SNI:                   cfg.SNI,
+		Path:                  cfg.Path,
+		SplitPath:             cfg.SplitPath,
+		SplitMode:             cfg.IsSplitMode(),
+		PacketUpMode:          cfg.IsPacketUpMode(),
+		MaxEachPostBytes:      cfg.MaxEachPostBytes,
+		PacketUpConcurrency:   cfg.PacketUpConcurrency,
+		Fingerprint:           cfg.Fingerprint,
+		H2Streams:             cfg.H2Streams,
+		BindAddr:              cfg.BindAddr,
+		TLSCertSHA256:         cfg.TLSCertSHA256,
+		DownlinkTLSCertSHA256: cfg.DownlinkTLSCertSHA256,
+	}
+}
+
+func newStatsHTTPServer(registry *mux.ServerRegistry) *http.Server {
+	muxHTTP := http.NewServeMux()
+	muxHTTP.HandleFunc("/stats", func(w http.ResponseWriter, r *http.Request) {
+		if !isAllowedStatsHost(r.Host) {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		if r.Method != http.MethodGet {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		snap := registry.Stats()
+		if err := json.NewEncoder(w).Encode(snap); err != nil {
+			log.Printf("xwall stats encode error: %v", err)
+		}
+	})
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !isAllowedStatsHost(r.Host) {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		if _, hasOrigin := r.Header["Origin"]; hasOrigin {
+			http.Error(w, "origin header not allowed", http.StatusForbidden)
+			return
+		}
+		muxHTTP.ServeHTTP(w, r)
+	})
+	return &http.Server{
+		Handler:           handler,
+		ReadHeaderTimeout: 5 * time.Second,
+		WriteTimeout:      5 * time.Second,
+		IdleTimeout:       30 * time.Second,
+		MaxHeaderBytes:    8192,
+	}
+}
+
+func isAllowedStatsHost(rawHost string) bool {
+	if rawHost == "" {
+		return false
+	}
+	host := rawHost
+	if h, port, err := net.SplitHostPort(rawHost); err == nil {
+		if port == "" {
+			return false
+		}
+		host = h
+	} else if strings.HasPrefix(rawHost, "[") && strings.HasSuffix(rawHost, "]") {
+		host = rawHost[1 : len(rawHost)-1]
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	addr, err := netip.ParseAddr(host)
+	if err != nil {
+		return false
+	}
+	u := addr.Unmap()
+	return u.IsLoopback()
+}
+
+func isLoopbackListenAddr(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return false
+	}
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}

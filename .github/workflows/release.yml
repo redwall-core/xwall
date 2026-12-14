@@ -1,0 +1,130 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions: {}
+
+jobs:
+  build:
+    name: Test and build release artifacts
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+
+      - name: Go vet
+        run: go vet ./...
+
+      - name: Tests with race detector
+        run: CGO_ENABLED=1 go test -race -p 2 -count=1 -timeout 300s ./...
+
+      - name: Build release binaries
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          commit="${GITHUB_SHA::7}"
+          build_date="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          ldflags="-s -w -X main.version=${GITHUB_REF_NAME} -X main.commit=${commit} -X main.buildDate=${build_date}"
+          for platform in linux/amd64 linux/arm64 windows/amd64 windows/arm64 darwin/amd64 darwin/arm64; do
+            goos="${platform%/*}"
+            goarch="${platform#*/}"
+            out="dist/xwall-${goos}-${goarch}"
+            if [ "$goos" = "windows" ]; then out="$out.exe"; fi
+            echo "building $out"
+            CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" \
+              go build -trimpath -ldflags="$ldflags" -o "$out" ./cmd/xwall
+          done
+          (
+            cd dist
+            sha256sum xwall-* > SHA256SUMS.txt
+            sha256sum -c SHA256SUMS.txt
+          )
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-dist
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    name: Publish immutable GitHub release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: release-dist
+          path: dist
+
+      - name: Create draft release with all assets
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          expected_files=(
+            "xwall-linux-amd64"
+            "xwall-linux-arm64"
+            "xwall-windows-amd64.exe"
+            "xwall-windows-arm64.exe"
+            "xwall-darwin-amd64"
+            "xwall-darwin-arm64"
+            "SHA256SUMS.txt"
+          )
+
+          asset_paths=()
+          for f in "${expected_files[@]}"; do
+            if [ ! -s "dist/$f" ]; then
+              echo "missing or empty artifact: dist/$f" >&2
+              exit 1
+            fi
+            asset_paths+=("dist/$f")
+          done
+
+          (cd dist && sha256sum -c SHA256SUMS.txt)
+
+          gh release create "$TAG" "${asset_paths[@]}" \
+            --draft \
+            --verify-tag \
+            --title "$TAG" \
+            --generate-notes
+
+      - name: Verify draft assets and publish release
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          expected_files=(
+            "xwall-linux-amd64"
+            "xwall-linux-arm64"
+            "xwall-windows-amd64.exe"
+            "xwall-windows-arm64.exe"
+            "xwall-darwin-amd64"
+            "xwall-darwin-arm64"
+            "SHA256SUMS.txt"
+          )
+
+          uploaded="$(gh release view "$TAG" --json assets --jq '.assets[].name')"
+          for f in "${expected_files[@]}"; do
+            if ! grep -Fxq "$f" <<< "$uploaded"; then
+              echo "asset missing from draft release $TAG: $f" >&2
+              exit 1
+            fi
+          done
+
+          gh release edit "$TAG" --draft=false

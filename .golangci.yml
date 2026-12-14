@@ -1,0 +1,127 @@
+# xwall strict lint configuration (golangci-lint v2 format).
+# The spec mandates zero warnings for: govet, errcheck, staticcheck,
+# ineffassign, gosec, revive.
+version: "2"
+
+linters:
+  default: none
+  enable:
+    - govet
+    - errcheck
+    - staticcheck
+    - ineffassign
+    - gosec
+    - revive
+    - unused
+    - unconvert
+    - unparam
+    - misspell
+    - copyloopvar
+    - prealloc
+    - nilerr
+    - noctx
+    - bodyclose
+    - durationcheck
+    - errorlint
+    - exhaustive
+    - gocritic
+    - makezero
+    - nilnesserr
+    - reassign
+    - sloglint
+    - spancheck
+    - sqlclosecheck
+    - tparallel
+    - usestdlibvars
+    - wastedassign
+  settings:
+    govet:
+      enable-all: true
+      disable:
+        - fieldalignment # hot-path structs are laid out deliberately; padding advice is noise here
+    errcheck:
+      check-blank: false # documented discards (e.g. defer conn.Close()) are allowed
+    staticcheck:
+      checks:
+        - all
+    gosec:
+      excludes:
+        - G404 # math/rand jitter for draining thresholds is non-cryptographic by design
+    revive:
+      rules:
+        - name: exported
+          severity: warning
+          disabled: false
+        - name: package-comments
+          severity: warning
+          disabled: false
+        - name: var-naming
+          severity: warning
+          disabled: false
+        - name: indent-error-flow
+          severity: warning
+          disabled: false
+        - name: errorf
+          severity: warning
+          disabled: false
+        - name: blank-imports
+          severity: warning
+          disabled: false
+        - name: context-as-argument
+          severity: warning
+          disabled: false
+        - name: context-keys-type
+          severity: warning
+          disabled: false
+        - name: dot-imports
+          severity: warning
+          disabled: false
+        - name: error-return
+          severity: warning
+          disabled: false
+        - name: error-strings
+          severity: warning
+          disabled: false
+        - name: error-naming
+          severity: warning
+          disabled: false
+        - name: increment-decrement
+          severity: warning
+          disabled: false
+        - name: range
+          severity: warning
+          disabled: false
+        - name: receiver-naming
+          severity: warning
+          disabled: false
+        - name: redefines-builtin-id
+          severity: warning
+          disabled: false
+        - name: time-naming
+          severity: warning
+          disabled: false
+        - name: unexported-return
+          severity: warning
+          disabled: false
+        - name: unreachable-code
+          severity: warning
+          disabled: false
+  exclusions:
+    rules:
+      # Test files may use non-crypto randomness and relaxed patterns.
+      - path: _test\.go
+        linters:
+          - gosec
+          - prealloc
+issues:
+  max-issues-per-linter: 0
+  max-same-issues: 0
+
+run:
+  timeout: 5m
+  tests: true
+
+formatters:
+  enable:
+    - gofmt
+    - goimports

@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security Vulnerability
+    url: https://github.com/redwall-core/xwall/security/advisories/new
+    about: Please do not open public issues for security vulnerabilities. Report them privately through a security advisory.
+  - name: Questions & Setup Help
+    url: https://github.com/redwall-core/xwall/discussions
+    about: Questions about deployment, Nginx, Clash/Mihomo integration, and general setup belong in Discussions.
