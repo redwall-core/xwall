@@ -2828,3 +2828,34 @@ func TestClientSessionStartTimeout(t *testing.T) {
 		}
 	})
 }
+
+func TestBufferedDownlinkFastNativeProbeTimings(t *testing.T) {
+	if got := adaptiveNativeProbeTimeout(0); got != 750*time.Millisecond {
+		t.Fatalf("adaptiveNativeProbeTimeout(0) = %v, want 750ms", got)
+	}
+	if got := adaptiveNativeProbeTimeout(100 * time.Millisecond); got != 750*time.Millisecond {
+		t.Fatalf("adaptiveNativeProbeTimeout(100ms) = %v, want 750ms", got)
+	}
+	if got := adaptiveNativeProbeTimeout(200 * time.Millisecond); got != 1000*time.Millisecond {
+		t.Fatalf("adaptiveNativeProbeTimeout(200ms) = %v, want 1000ms", got)
+	}
+	if got := adaptiveNativeProbeTimeout(600 * time.Millisecond); got != 2000*time.Millisecond {
+		t.Fatalf("adaptiveNativeProbeTimeout(600ms) = %v, want 2000ms", got)
+	}
+
+	if got := adaptiveBufferedNativeSilence(80*time.Millisecond, true); got != 800*time.Millisecond {
+		t.Fatalf("adaptiveBufferedNativeSilence(80ms, dl) = %v, want 800ms", got)
+	}
+	if got := adaptiveBufferedNativeSilence(200*time.Millisecond, true); got != 1200*time.Millisecond {
+		t.Fatalf("adaptiveBufferedNativeSilence(200ms, dl) = %v, want 1200ms", got)
+	}
+	if got := adaptiveBufferedNativeSilence(400*time.Millisecond, true); got != 1500*time.Millisecond {
+		t.Fatalf("adaptiveBufferedNativeSilence(400ms, dl) = %v, want 1500ms", got)
+	}
+	if got := adaptiveBufferedNativeSilence(80*time.Millisecond, false); got != 1000*time.Millisecond {
+		t.Fatalf("adaptiveBufferedNativeSilence(80ms, reply) = %v, want 1000ms", got)
+	}
+	if got := adaptiveBufferedNativeSilence(400*time.Millisecond, false); got != 2000*time.Millisecond {
+		t.Fatalf("adaptiveBufferedNativeSilence(400ms, reply) = %v, want 2000ms", got)
+	}
+}

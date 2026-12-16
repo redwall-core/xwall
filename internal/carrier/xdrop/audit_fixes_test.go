@@ -592,11 +592,18 @@ func TestXDropMultiDeviceGetModeRetriesKnock(t *testing.T) {
 		t.Fatalf("putCount after 7s without s2c/0 = %d, want 2 (1 knock retry)", got)
 	}
 
-	// Verify it retries at most ONCE even if more time passes.
-	advance(20 * time.Second)
-	time.Sleep(100 * time.Millisecond)
-	if got := cliBackend.putCount.Load(); got != 2 {
-		t.Fatalf("putCount after additional 20s = %d, want 2 (at most 1 retry)", got)
+	// Verify knock retries are strictly bounded at maxKnockRetries.
+	for want := int64(3); want <= 1+maxKnockRetries; want++ {
+		advance(15 * time.Second)
+		waitStep := time.Now().Add(2 * time.Second)
+		for cliBackend.putCount.Load() < want && time.Now().Before(waitStep) {
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	advance(30 * time.Second)
+	time.Sleep(80 * time.Millisecond)
+	if got := cliBackend.putCount.Load(); got != 1+maxKnockRetries {
+		t.Fatalf("putCount after exhausting retries = %d, want %d (1 initial + %d retries)", got, 1+maxKnockRetries, maxKnockRetries)
 	}
 }
 

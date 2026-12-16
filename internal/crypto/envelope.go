@@ -105,6 +105,47 @@ func SealEnvelope(sealer *Sealer, frames []byte, earlyStream bool, maxBatchBytes
 	return out, nil
 }
 
+// SealEnvelopeFlushPad seals a zero-frame data envelope padded to at least
+// targetTotalBytes (clamped to min(len(dst), maxBatchBytes)) with zero heap
+// allocations. It is used on CDN-buffered downlinks (such as packet-up GET) to
+// push trailing interactive replies past intermediate proxy response buffers
+// without altering the v2 wire format.
+func SealEnvelopeFlushPad(sealer *Sealer, targetTotalBytes, maxBatchBytes int, dst []byte) ([]byte, error) {
+	if len(dst) < EnvelopeOverhead {
+		return nil, fmt.Errorf("%w: need %d, have %d", ErrShortEnvelopeBuf, EnvelopeOverhead, len(dst))
+	}
+	maxTotal := len(dst)
+	if maxBatchBytes > 0 && maxBatchBytes < maxTotal {
+		maxTotal = maxBatchBytes
+	}
+	if maxTotal < EnvelopeOverhead {
+		return nil, fmt.Errorf("%w: maxBatchBytes %d < need %d", ErrShortEnvelopeBuf, maxTotal, EnvelopeOverhead)
+	}
+	totalLen := targetTotalBytes
+	if totalLen < EnvelopeOverhead {
+		totalLen = EnvelopeOverhead
+	}
+	if totalLen > maxTotal {
+		totalLen = maxTotal
+	}
+	padLen := totalLen - EnvelopeOverhead
+	ptLen := EnvelopeFramesLenLen + padLen
+	bodyLen := ptLen + EnvelopeTagLen
+
+	out := dst[:totalLen]
+	out[0] = EnvelopeTypeData
+	out[1] = 0x00
+	binary.BigEndian.PutUint32(out[2:6], uint32(bodyLen)) // #nosec G115 -- bounded by maxTotal
+	binary.BigEndian.PutUint32(out[6:10], 0)
+	if padLen > 0 {
+		clear(out[10 : EnvelopeHeaderLen+ptLen])
+	}
+	if _, err := sealer.Seal(out[EnvelopeHeaderLen:EnvelopeHeaderLen], out[EnvelopeHeaderLen:EnvelopeHeaderLen+ptLen], out[:EnvelopeHeaderLen]); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // SealEnvelopeCloseNotify seals a zero-frame close_notify envelope into dst
 // without heap allocations. The returned slice aliases dst.
 func SealEnvelopeCloseNotify(sealer *Sealer, dst []byte) ([]byte, error) {

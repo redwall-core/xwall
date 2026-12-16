@@ -24,6 +24,12 @@ import (
 // ErrClientClosed is returned when an operation is attempted on a closed Client.
 var ErrClientClosed = errors.New("xwallclient: client closed")
 
+// IsPermanentError reports whether err represents a non-retryable transport,
+// authentication, or certificate-pin failure.
+func IsPermanentError(err error) bool {
+	return errors.Is(err, carrier.ErrPermanent) || errors.Is(err, carrier.ErrAuthRejected)
+}
+
 // BaseDialer establishes a stream-oriented TCP carrier connection. The network
 // argument is always "tcp". Implementations may apply routing policy, bind a
 // specific interface, or chain the carrier through another streaming proxy.
@@ -113,8 +119,9 @@ type Config struct {
 	// PoolSize is the number of pooled links per direction. Zero selects 2 (or 1 for xdrop).
 	PoolSize int
 	// IdlePoolTimeout controls idle pool scale-down. Zero selects the protocol
-	// default of 120 seconds, positive values override it, and negative values
-	// disable idle scale-down.
+	// default (120 seconds for h2, or xdrop.sleep_after_sec for xdrop so idle
+	// clients enter zero-request Sleep standby), positive values override it,
+	// and negative values disable idle scale-down.
 	IdlePoolTimeout time.Duration
 	// BindAddr optionally binds direct outbound carrier sockets to a local IP.
 	BindAddr string

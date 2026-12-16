@@ -58,6 +58,11 @@ type Capabilities struct {
 	// Google Drive, memblob), disabling aggressive 2.5s TCP watchdogs and
 	// switching stall/retransmit intervals to storage-friendly cadences.
 	AsyncStorage bool
+	// BufferedDownlink indicates a carrier whose server-to-client stream may
+	// traverse a buffering CDN/reverse-proxy edge (e.g. HTTP/2 packet-up GET),
+	// where small downlink frames can be held by an intermediate proxy buffer
+	// for several seconds while hop-by-hop transport liveness remains healthy.
+	BufferedDownlink bool
 }
 
 // Link is one message-oriented carrier channel connecting client and server.
@@ -101,6 +106,23 @@ type RTTProvider interface {
 	InitialRTT() time.Duration
 }
 
+// ClosingNotifier is an optional interface implemented by buffered/asynchronous
+// Links (such as XDrop) that enforce in-memory segment backpressure during
+// steady state. Calling BeginClose wakes any blocked SendBatch so the active
+// writer can enqueue its in-flight batch and trailing close_notify immediately
+// before Link.Close flushes all pending segments.
+type ClosingNotifier interface {
+	BeginClose()
+}
+
+// ClosingAborter is an optional interface implemented by buffered/asynchronous
+// Links (such as XDrop) to discard unsent outbound buffers and cancel in-flight
+// transfers immediately when the remote peer has already terminated the session
+// (e.g. after receiving EnvelopeFlagSessionClose).
+type ClosingAborter interface {
+	AbortClose()
+}
+
 // Transport is the client-side factory for carrier Links.
 type Transport interface {
 	// DialLink establishes a new carrier Link with the requested direction.
@@ -129,4 +151,10 @@ var (
 	ErrTransportClosed = errors.New("xwall carrier: transport closed")
 	// ErrListenerClosed is returned by AcceptLink on a closed Listener.
 	ErrListenerClosed = errors.New("xwall carrier: listener closed")
+	// ErrPermanent marks non-retryable dial/configuration errors (such as TLS
+	// certificate pin mismatch, unsupported protocol, or revoked storage access).
+	ErrPermanent = errors.New("xwall carrier: permanent transport error")
+	// ErrAuthRejected marks explicit peer authentication or session-tombstone
+	// rejections (such as HTTP 404/401/403 pre-auth gate rejection).
+	ErrAuthRejected = errors.New("xwall carrier: authentication rejected")
 )

@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/redwall-core/xwall/v2/internal/carrier"
 	"golang.org/x/crypto/hkdf"
 )
 
@@ -84,7 +85,7 @@ var (
 	ErrMissingSegment = errors.New("xwall xdrop: missing segment timeout")
 	// ErrPermanentStorage is wrapped on non-retryable storage errors such as
 	// invalid credentials, forbidden access, revoked tokens, or missing buckets.
-	ErrPermanentStorage = errors.New("xwall xdrop: permanent storage error")
+	ErrPermanentStorage = fmt.Errorf("%w: xwall xdrop: permanent storage error", carrier.ErrPermanent)
 )
 
 func isPermanentStorageErr(err error) bool {
@@ -524,4 +525,15 @@ func applyPollJitter(base time.Duration, pct int, minFloor time.Duration) time.D
 		return minFloor
 	}
 	return out
+}
+
+func randomDurationUpTo(maxDur time.Duration) time.Duration {
+	if maxDur <= 0 {
+		return 0
+	}
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return 0
+	}
+	return time.Duration(binary.BigEndian.Uint64(b[:]) % (uint64(maxDur) + 1)) // #nosec G115 -- maxDur > 0
 }

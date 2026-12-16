@@ -24,6 +24,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/redwall-core/xwall/v2/internal/carrier"
 	utls "github.com/refraction-networking/utls"
 )
 
@@ -301,7 +302,7 @@ func (b *S3Backend) dialUTLS(ctx context.Context, network, addr string) (net.Con
 		expectedPin := b.certPin
 		tlsCfg.VerifyConnection = func(cs utls.ConnectionState) error {
 			if len(cs.PeerCertificates) == 0 {
-				return errors.New("xwall xdrop: tls_cert_sha256 verification failed: no peer certificates")
+				return fmt.Errorf("%w: xwall xdrop: tls_cert_sha256 verification failed: no peer certificates", carrier.ErrPermanent)
 			}
 			leafSum := sha256.Sum256(cs.PeerCertificates[0].Raw)
 			spkiSum := sha256.Sum256(cs.PeerCertificates[0].RawSubjectPublicKeyInfo)
@@ -309,7 +310,7 @@ func (b *S3Backend) dialUTLS(ctx context.Context, network, addr string) (net.Con
 				subtle.ConstantTimeCompare(spkiSum[:], expectedPin[:]) == 1 {
 				return nil
 			}
-			return errors.New("xwall xdrop: tls_cert_sha256 pin mismatch")
+			return fmt.Errorf("%w: xwall xdrop: tls_cert_sha256 pin mismatch", carrier.ErrPermanent)
 		}
 	}
 

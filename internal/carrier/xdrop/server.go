@@ -293,6 +293,28 @@ func (s *ServerListener) activeLinkCount() int {
 	return n
 }
 
+func (s *ServerListener) discoveryBurstWindow() time.Duration {
+	win := max(6*s.cfg.WakeMaxPoll, s.cfg.SleepPoll*3/2)
+	if win < 500*time.Millisecond {
+		win = 500 * time.Millisecond
+	}
+	if win > 18*time.Second {
+		win = 18 * time.Second
+	}
+	return win
+}
+
+func (s *ServerListener) discoveryBurstInterval() time.Duration {
+	iv := max(s.cfg.ActivePoll*2, s.cfg.WakeMaxPoll/5)
+	if iv < s.cfg.ActivePoll {
+		iv = s.cfg.ActivePoll
+	}
+	if iv > 600*time.Millisecond {
+		iv = 600 * time.Millisecond
+	}
+	return iv
+}
+
 func (s *ServerListener) discoveryLoop() {
 	defer s.wg.Done()
 	defer close(s.acceptCh)
@@ -300,6 +322,8 @@ func (s *ServerListener) discoveryLoop() {
 	var errBackoff time.Duration
 	maxErrBackoff := max(s.cfg.SleepPoll*time.Duration(s.cfg.NightScale), 60*time.Second)
 	failedKnocks := make(map[[sha256.Size]byte]time.Time)
+	burstUntil := make(map[string]time.Time)
+	var nextFullPollAt time.Time
 
 	for {
 		if s.ctx.Err() != nil {
@@ -313,21 +337,47 @@ func (s *ServerListener) discoveryLoop() {
 				delete(failedKnocks, h)
 			}
 		}
+		for tag, exp := range burstUntil {
+			if !now.Before(exp) {
+				delete(burstUntil, tag)
+			}
+		}
 		tags := s.serverCtx.DeriveUserTags(DeriveUserTag)
 		mode := ResolveDiscoveryMode(s.cfg.DiscoveryMode, len(tags))
 
 		hadErr := false
+		didFullScan := true
 		if mode == DiscoveryGet {
+			if !nextFullPollAt.IsZero() && nextFullPollAt.Sub(now) > maxErrBackoff*2 {
+				nextFullPollAt = now
+			}
+			targetedBurstOnly := len(burstUntil) > 0 && !nextFullPollAt.IsZero() && now.Before(nextFullPollAt)
+			if targetedBurstOnly {
+				didFullScan = false
+			}
+			burstWin := s.discoveryBurstWindow()
 			for userTag, userName := range tags {
 				if s.ctx.Err() != nil {
 					return
 				}
+				if targetedBurstOnly {
+					if _, activeBurst := burstUntil[userTag]; !activeBurst {
+						continue
+					}
+				} else {
+					delete(burstUntil, userTag)
+				}
 				key := knockKeyGet(s.cfg.Prefix, userTag)
-				if s.pollKnockKey(key, userTag, userName, failedKnocks) {
+				accepted, perr := s.pollKnockKey(key, userTag, userName, failedKnocks)
+				if perr {
 					hadErr = true
+				}
+				if accepted {
+					burstUntil[userTag] = s.cfg.Clock().Add(burstWin)
 				}
 			}
 		} else {
+			clear(burstUntil)
 			knockPrefix := s.cfg.Prefix + "/k/"
 			items, err := s.backend.List(s.ctx, knockPrefix, maxListKnockKeys)
 			if err != nil {
@@ -353,7 +403,7 @@ func (s *ServerListener) discoveryLoop() {
 						s.wakeCleanup()
 						continue
 					}
-					if s.pollKnockKey(meta.Key, userTag, expectedUser, failedKnocks) {
+					if _, perr := s.pollKnockKey(meta.Key, userTag, expectedUser, failedKnocks); perr {
 						hadErr = true
 					}
 				}
@@ -363,25 +413,54 @@ func (s *ServerListener) discoveryLoop() {
 		// Determine next discovery poll interval:
 		// Sleep phase (0 active links): sleep_poll * night_scale ± jitter.
 		// Active links present: slower background discovery (wake_max_poll ± jitter).
+		// Wake burst (just consumed a get-mode knock): short targeted burst on that
+		// userTag so a concurrent sibling device sharing the same PSK connects fast
+		// without adding any idle requests.
 		// Storage errors: exponential backoff capped at max(sleep_poll*night_scale, 60s).
+		postNow := s.cfg.Clock()
+		for tag, exp := range burstUntil {
+			if !postNow.Before(exp) {
+				delete(burstUntil, tag)
+			}
+		}
+
 		var rawBaseDelay time.Duration
 		if s.activeLinkCount() == 0 {
-			rawBaseDelay = s.cfg.sleepBaseInterval(s.cfg.Clock())
+			rawBaseDelay = s.cfg.sleepBaseInterval(postNow)
 		} else {
 			rawBaseDelay = s.cfg.WakeMaxPoll
 		}
 
-		var delay time.Duration
+		var fullDelay time.Duration
 		if hadErr {
 			if errBackoff == 0 {
 				errBackoff = rawBaseDelay
 			} else {
 				errBackoff = nextWakeDelay(errBackoff, maxErrBackoff)
 			}
-			delay = applyPollJitter(errBackoff, s.cfg.PollJitterPct, s.cfg.ActivePoll)
+			fullDelay = applyPollJitter(errBackoff, s.cfg.PollJitterPct, s.cfg.ActivePoll)
 		} else {
 			errBackoff = 0
-			delay = applyPollJitter(rawBaseDelay, s.cfg.PollJitterPct, s.cfg.ActivePoll)
+			fullDelay = applyPollJitter(rawBaseDelay, s.cfg.PollJitterPct, s.cfg.ActivePoll)
+		}
+
+		if didFullScan || nextFullPollAt.IsZero() {
+			nextFullPollAt = postNow.Add(fullDelay)
+		}
+
+		delay := fullDelay
+		if !didFullScan {
+			rem := nextFullPollAt.Sub(postNow)
+			if rem < 0 {
+				rem = 0
+			}
+			delay = rem
+		}
+		if !hadErr && mode == DiscoveryGet && len(burstUntil) > 0 {
+			burstDelay := applyPollJitter(s.discoveryBurstInterval(), s.cfg.PollJitterPct, s.cfg.ActivePoll)
+			if burstDelay < delay {
+				delay = burstDelay
+			}
 		}
 
 		timer := time.NewTimer(delay)
@@ -423,7 +502,7 @@ func (s *ServerListener) deleteKnockImmediate(key, fileID string) error {
 	return nil
 }
 
-func (s *ServerListener) pollKnockKey(key, userTag, expectedUser string, failedKnocks map[[sha256.Size]byte]time.Time) bool {
+func (s *ServerListener) pollKnockKey(key, userTag, expectedUser string, failedKnocks map[[sha256.Size]byte]time.Time) (accepted, hadErr bool) {
 	var (
 		data   []byte
 		found  bool
@@ -437,20 +516,20 @@ func (s *ServerListener) pollKnockKey(key, userTag, expectedUser string, failedK
 	}
 	if errors.Is(err, ErrObjectTooLarge) {
 		// Echelon 2: oversized knock object — delete immediately without allocating.
-		return s.deleteKnockImmediate(key, fileID) != nil
+		return false, s.deleteKnockImmediate(key, fileID) != nil
 	}
 	if err != nil {
-		return s.ctx.Err() == nil
+		return false, s.ctx.Err() == nil
 	}
 	if !found {
-		return false
+		return false, false
 	}
 
 	knockHash := sha256.Sum256(data)
 	if exp, ok := failedKnocks[knockHash]; ok && s.cfg.Clock().Before(exp) {
 		// Already processed this undeleted knock recently; stay in error backoff
 		// until cleanupLoop removes it.
-		return true
+		return false, true
 	}
 
 	// Delete consumed knock object synchronously (valid or invalid) to minimize
@@ -464,14 +543,14 @@ func (s *ServerListener) pollKnockKey(key, userTag, expectedUser string, failedK
 	hadDelErr := delErr != nil
 
 	if len(data) < knockHeaderBytes+batchLenHdrBytes {
-		return hadDelErr
+		return false, hadDelErr
 	}
 
 	gateToken := base64.RawURLEncoding.EncodeToString(data[:crypto.GatePayloadLen])
 	gatePath := gatePathForUser(s.cfg.Prefix, userTag)
 	_, authedUser, verr := s.serverCtx.VerifyHeaderGate(gateToken, gatePath, s.cfg.Clock())
 	if verr != nil || authedUser != expectedUser {
-		return hadDelErr
+		return false, hadDelErr
 	}
 
 	var rawID [linkIDBytes]byte
@@ -481,21 +560,21 @@ func (s *ServerListener) pollKnockKey(key, userTag, expectedUser string, failedK
 	maxBatch := linkMaxBatchBytes(s.cfg.SegmentBytes)
 	batches, uerr := unpackBatches(data[knockHeaderBytes:], maxBatch)
 	if uerr != nil || len(batches) == 0 {
-		return hadDelErr
+		return false, hadDelErr
 	}
 
 	s.mu.Lock()
 	if s.closed.Load() {
 		s.mu.Unlock()
-		return hadDelErr
+		return false, hadDelErr
 	}
 	if _, exists := s.links[linkIDHex]; exists {
 		s.mu.Unlock()
-		return hadDelErr
+		return false, hadDelErr
 	}
 	if _, seen := s.seenLinks[linkIDHex]; seen {
 		s.mu.Unlock()
-		return hadDelErr
+		return false, hadDelErr
 	}
 
 	id := s.nextID.Add(1)
@@ -526,10 +605,11 @@ func (s *ServerListener) pollKnockKey(key, userTag, expectedUser string, failedK
 
 	select {
 	case s.acceptCh <- lnk:
+		return true, hadDelErr
 	case <-s.ctx.Done():
 		_ = lnk.Close()
+		return false, hadDelErr
 	}
-	return hadDelErr
 }
 
 func (s *ServerListener) pruneSeenLinks() {

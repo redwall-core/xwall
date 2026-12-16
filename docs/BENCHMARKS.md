@@ -71,6 +71,8 @@ go test -run '^$' -bench='^(BenchmarkSealOpenRecord|BenchmarkFrameEncodeDecode|B
 | **Chaos: Proactive Rotation** | 8 MiB echo across 9 carrier link dials | **`0%` loss**, SHA-256 match |
 | **Server Ring Memory Scaling (`max_memory_mb=64`)** | Peak ring bytes at `1 / 10 / 50 / 100` streams | `178 / 1,780 / 8,900 / 17,828 KiB` (`178.3 KiB/stream`, linear) |
 
+> **Operating envelope notes:** 3-Lane QoS guarantees strict scheduling priority inside the `xwall` multiplexer (`+0.26 ms` p50 under 4 bulk streams when bottlenecked in mux/app queues); when an external physical TCP link itself is 100% saturated, interactive traffic still shares kernel/bottleneck TCP queuing. Proactive carrier link rotation under continuous bulk load incurs ~2–3% typical retransmission overhead on in-flight frames during link drain.
+
 **Reproduce:**
 
 ```bash
@@ -80,6 +82,8 @@ go test -run '^$' -bench='^(BenchmarkReportStreamOpenRTT50ms|BenchmarkReportQoSU
 ---
 
 ## 3. `XDrop` (S3) Request Economics
+
+> **Scope:** The zero-`LIST` data plane and request economics below apply strictly to the **S3** backend (`backend: "s3"`). The Google Drive API v3 backend (`backend: "gdrive"`) resolves uncached segments via Drive `files.list` lookups and is positioned as a higher-latency emergency whitelist fallback.
 
 ![xwall v2.0.0 XDrop S3 Request Economics](./assets/bench-xdrop-economics.svg)
 

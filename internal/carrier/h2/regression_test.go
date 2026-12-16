@@ -4652,3 +4652,41 @@ func TestH2M1M3M4M5M6Fixes(t *testing.T) {
 		}
 	})
 }
+
+func TestH2IncompletePOSTNoTimingOracle(t *testing.T) {
+	srv := newMinimalTestH2Server(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	ln, err := (&net.ListenConfig{}).Listen(ctx, "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = srv.ServeListener(ctx, ln) }()
+	defer func() { _ = srv.Close() }()
+
+	// Large incomplete POST (Content-Length: 100000, partial body) on the secret
+	// path must abort immediately without waiting on a 15ms body-drain timer.
+	conn, err := (&net.Dialer{Timeout: 2 * time.Second}).DialContext(ctx, "tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+
+	reqRaw := "POST /secret HTTP/1.1\r\nHost: localhost\r\nContent-Length: 100000\r\n\r\npartial-body"
+	start := time.Now()
+	if _, werr := io.WriteString(conn, reqRaw); werr != nil {
+		t.Fatal(werr)
+	}
+	rawResp, rerr := io.ReadAll(conn)
+	elapsed := time.Since(start)
+	if rerr != nil {
+		t.Fatalf("read response: %v", rerr)
+	}
+	if !bytes.Contains(rawResp, []byte("404 Not Found")) {
+		t.Fatalf("expected 404 Not Found, got:\n%s", string(rawResp))
+	}
+	if elapsed >= 10*time.Millisecond {
+		t.Fatalf("incomplete POST took %v, expected < 10ms (no drain timing oracle)", elapsed)
+	}
+}

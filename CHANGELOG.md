@@ -2,6 +2,27 @@
 
 All notable changes to **xwall** are documented in this file.
 
+## [2.0.1] — 2026-12-16
+
+### Security
+- Eliminated `404` body-length and timing oracles on HTTP/2 active-probe paths (including incomplete `POST` requests), ensuring uniform decoy/`404` responses before handshake ingestion.
+- Enforced strict `#fragment` (node name) validation in `config.ParseURI`: decoded fragments containing any Unicode control character (`\x00`, `\r`, `\n`, `\x1b`, C0/C1, DEL) or exceeding `128` runes are explicitly rejected with `ErrInvalidURI`.
+- Unified IPv4-mapped IPv6 (`::ffff:0:0:0/96`) rejection unconditionally across all local ingress interfaces (`SOCKS5 TCP` returning `REP=0x08`, `SOCKS5 UDP`, and `HTTP CONNECT` returning `400 Bad Request`) regardless of `allow_private_targets`.
+
+### Fixed
+- Propagated `EnvelopeFlagSessionClose` from server-initiated `KickUser` / `DELETE /api/v1/users/{name}` to immediately close the client `mux.Session` and tear down local proxied TCP sockets.
+- Added adaptive ACK-gated `FlushPad` (`SealEnvelopeFlushPad`, `BufferedDownlink: true`) on `packet-up` downlinks to push trailing interactive replies past buffering CDN/proxy buffers without altering the v2 wire format, and fixed clean `packet-up` `GET` teardown to prevent spurious `upstream prematurely closed` Nginx errors.
+- Added fail-fast permanent error classification (`carrier.ErrPermanent`, `carrier.ErrAuthRejected`, `xwallclient.IsPermanentError`) in `Session.Start()` for non-retryable failures such as `tls_cert_sha256` pin mismatch and `404` gate rejection.
+- Guaranteed priority delivery of `EnvelopeFlagSessionClose` in `XDrop` (`s3` and `gdrive`) under sustained bulk traffic, and added targeted wake bursts with adaptive `knock` retry for reliable concurrent multi-device startups in `discovery_mode: "get"`.
+
+### Changed
+- Aligned `xdrop` default `idle_pool_timeout` with `xdrop.sleep_after_sec` so idle clients enter zero-request Sleep standby automatically.
+- Updated `examples/nginx-stream.example.conf` with `proxy_protocol`, `real_ip_header`, `msie_padding off`, `proxy_intercept_errors on`, `grpc_intercept_errors on`, and unified `@decoy_404`.
+
+### Documentation
+- Documented unconditional IPv4-mapped IPv6 rejection across all ingress/outbound paths, the `MaxUDPFlowsPerSession = 128` per-session UDP flow cap, 3-Lane QoS operating envelope under full TCP link saturation, and ~2–3% typical retransmission overhead during proactive link rotation in `PROTOCOL.md`, `PROTOCOL.ru.md`, `README.md`, `README.ru.md`, `BENCHMARKS.md`, and `BENCHMARKS.ru.md`.
+- Clarified across all documentation and benchmarks that the `0 LIST` data plane applies strictly to the XDrop `s3` backend, while `gdrive` uses Google Drive API v3 `files.list` lookups and is positioned as a higher-latency emergency whitelist fallback.
+
 ## [2.0.0] — Initial Release
 
 ### Cryptography & Security

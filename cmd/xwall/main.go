@@ -38,7 +38,7 @@ import (
 	"github.com/redwall-core/xwall/v2/internal/proxy"
 )
 
-const shutdownTimeout = 5 * time.Second
+const shutdownTimeout = 10 * time.Second
 
 // usage is printed on incorrect invocation.
 const usage = `xwall — Red Wall HTTP/2 + E2E PQ transport (v2.0.0)
@@ -411,10 +411,6 @@ func runClient(ctx context.Context, args []string) error {
 		}
 	}
 
-	sid, err := crypto.GenerateSessionID()
-	if err != nil {
-		return err
-	}
 	var tr carrier.Transport
 	if cfg.IsXDrop() {
 		bCfg := cfg.XDrop.ToBackendConfig()
@@ -454,29 +450,85 @@ func runClient(ctx context.Context, args []string) error {
 	if cfg.IsXDrop() {
 		startTimeout = 45 * time.Second
 	}
-	sess, err := mux.NewClientSession(ctx, mux.ClientConfig{
-		Dial: proxy.NewLinkDialer(
-			tr,
-			cfg.ServerPubKeyBytes[:],
-			cfg.PSKBytes[:],
-			sid,
-			cfg.CarrierMode(),
-			cfg.CipherSuite,
-		),
-		SessionID:       sid,
-		PoolSize:        cfg.PoolSize,
-		StartTimeout:    startTimeout,
-		Split:           false,
-		IdlePoolTimeout: idlePoolTimeout,
-	})
+	// Keep the session parent context alive across SIGINT/SIGTERM/CTRL_BREAK so
+	// activeSess.Close() can seal and upload EnvelopeFlagSessionClose over async
+	// cloud storage before session goroutines are force-cancelled.
+	sessBaseCtx, cancelSessBase := context.WithCancel(context.Background())
+	defer cancelSessBase()
+
+	newStartedSession := func(startCtx context.Context) (*mux.Session, error) {
+		newSID, gerr := crypto.GenerateSessionID()
+		if gerr != nil {
+			return nil, gerr
+		}
+		s, nerr := mux.NewClientSession(sessBaseCtx, mux.ClientConfig{
+			Dial: proxy.NewLinkDialer(
+				tr,
+				cfg.ServerPubKeyBytes[:],
+				cfg.PSKBytes[:],
+				newSID,
+				cfg.CarrierMode(),
+				cfg.CipherSuite,
+			),
+			SessionID:       newSID,
+			PoolSize:        cfg.PoolSize,
+			StartTimeout:    startTimeout,
+			Split:           false,
+			IdlePoolTimeout: idlePoolTimeout,
+		})
+		if nerr != nil {
+			return nil, nerr
+		}
+		var serr error
+		startDone := make(chan struct{})
+		go func() {
+			serr = s.Start()
+			close(startDone)
+		}()
+		select {
+		case <-startDone:
+			if serr != nil {
+				_ = s.Close()
+				return nil, serr
+			}
+			return s, nil
+		case <-startCtx.Done():
+			_ = s.Close()
+			<-startDone
+			return nil, startCtx.Err()
+		}
+	}
+	sess, err := newStartedSession(ctx)
 	if err != nil {
 		_ = tr.Close()
 		return err
 	}
-	if err := sess.Start(); err != nil {
-		_ = sess.Close()
-		_ = tr.Close()
-		return err
+
+	var sessMu sync.Mutex
+	curSess := sess
+	sessClosing := false
+	getSession := func(reqCtx context.Context, prev *mux.Session) (*mux.Session, error) {
+		if err := reqCtx.Err(); err != nil {
+			return nil, err
+		}
+		sessMu.Lock()
+		defer sessMu.Unlock()
+		if sessClosing || ctx.Err() != nil {
+			return nil, mux.ErrSessionClosed
+		}
+		if prev != nil && curSess == prev {
+			_ = curSess.Close()
+			curSess = nil
+		}
+		if curSess != nil {
+			return curSess, nil
+		}
+		next, nerr := newStartedSession(reqCtx)
+		if nerr != nil {
+			return nil, nerr
+		}
+		curSess = next
+		return curSess, nil
 	}
 
 	if !isLoopbackListenAddr(cfg.Socks5Listen) {
@@ -495,7 +547,7 @@ func runClient(ctx context.Context, args []string) error {
 
 	serveErrCh := make(chan error, 1)
 	go func() {
-		serveErrCh <- proxy.ListenAndServe(proxyCtx, cfg.Socks5Listen, sess)
+		serveErrCh <- proxy.ListenAndServeProvider(proxyCtx, cfg.Socks5Listen, getSession)
 	}()
 
 	var runErr error
@@ -510,7 +562,14 @@ func runClient(ctx context.Context, args []string) error {
 
 	done := make(chan struct{})
 	go func() {
-		_ = sess.Close()
+		sessMu.Lock()
+		sessClosing = true
+		activeSess := curSess
+		curSess = nil
+		sessMu.Unlock()
+		if activeSess != nil {
+			_ = activeSess.Close()
+		}
 		_ = tr.Close()
 		if runErr == nil {
 			if serr := <-serveErrCh; serr != nil && ctx.Err() == nil {

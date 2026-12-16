@@ -21,6 +21,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/redwall-core/xwall/v2/internal/carrier"
 	utls "github.com/refraction-networking/utls"
 )
 
@@ -304,7 +305,7 @@ func (b *GDriveBackend) dialUTLS(ctx context.Context, network, addr string) (net
 		pin := expectedPin
 		tlsCfg.VerifyConnection = func(cs utls.ConnectionState) error {
 			if len(cs.PeerCertificates) == 0 {
-				return errors.New("xwall xdrop gdrive: tls_cert_sha256 verification failed: no peer certificates")
+				return fmt.Errorf("%w: xwall xdrop gdrive: tls_cert_sha256 verification failed: no peer certificates", carrier.ErrPermanent)
 			}
 			leafSum := sha256.Sum256(cs.PeerCertificates[0].Raw)
 			spkiSum := sha256.Sum256(cs.PeerCertificates[0].RawSubjectPublicKeyInfo)
@@ -312,7 +313,7 @@ func (b *GDriveBackend) dialUTLS(ctx context.Context, network, addr string) (net
 				subtle.ConstantTimeCompare(spkiSum[:], pin[:]) == 1 {
 				return nil
 			}
-			return errors.New("xwall xdrop gdrive: tls_cert_sha256 pin mismatch")
+			return fmt.Errorf("%w: xwall xdrop gdrive: tls_cert_sha256 pin mismatch", carrier.ErrPermanent)
 		}
 	}
 	uconn := buildS3UTLSConn(rawConn, tlsCfg, b.helloID)

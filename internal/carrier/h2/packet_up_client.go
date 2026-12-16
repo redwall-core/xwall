@@ -123,9 +123,10 @@ func newClientPacketUpLink(tr *ClientTransport, upConn, dnConn *pooledH2Conn, sa
 	return &clientPacketUpLink{
 		id: id,
 		caps: carrier.Capabilities{
-			Direction:       role,
-			MaxBatchBytes:   tr.cfg.MaxBatchBytes,
-			NativeKeepalive: false,
+			Direction:        role,
+			MaxBatchBytes:    tr.cfg.MaxBatchBytes,
+			NativeKeepalive:  false,
+			BufferedDownlink: true,
 		},
 		tr:          tr,
 		upConn:      upConn,

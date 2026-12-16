@@ -3,6 +3,7 @@ package mux
 import (
 	"context"
 	"crypto/rand"
+	"crypto/x509"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -42,6 +43,13 @@ const (
 	defaultAsyncMaxFrozenSilence   = 120 * time.Second
 	defaultReplyBlackholeSilence   = 3500 * time.Millisecond
 	defaultReplyBlackholeProbe     = 3000 * time.Millisecond
+	defaultBufferedReplySilence    = 12 * time.Second
+	defaultBufferedE2EProbeTimeout = 4 * time.Second
+	defaultBufferedMinStallTimeout = 10 * time.Second
+	defaultBufferedMaxStallTimeout = 16 * time.Second
+	bufferedDownlinkFlushBytes     = 4096
+	bufferedDownlinkMinFlushDelay  = 250 * time.Millisecond
+	bufferedDownlinkMaxFlushDelay  = 400 * time.Millisecond
 	defaultPoolDialStagger         = 600 * time.Millisecond
 	defaultSessionIdleTimeout      = 300 * time.Second
 	defaultIdlePoolTimeout         = 120 * time.Second
@@ -210,6 +218,7 @@ type linkConn struct {
 	wantCloseNotify   atomic.Bool
 	wantSessionClose  atomic.Bool
 	peerSessionClosed atomic.Bool
+	sealerBroken      atomic.Bool
 	nativePinging     atomic.Bool
 	txProbeInFlight   atomic.Bool
 	suspectFrozen     atomic.Bool
@@ -354,6 +363,71 @@ func adaptiveBlackholeProbeTimeout(srtt time.Duration) time.Duration {
 	return limit
 }
 
+// adaptiveNativeProbeTimeout returns a tight hop-by-hop H2 PING timeout for
+// BufferedDownlink carriers so frozen TCP downlinks are detected quickly
+// without false-killing healthy links (which answer H2 PING in ~1 RTT).
+func adaptiveNativeProbeTimeout(srtt time.Duration) time.Duration {
+	if srtt <= 0 {
+		return 750 * time.Millisecond
+	}
+	limit := 5 * srtt
+	if limit < 750*time.Millisecond {
+		return 750 * time.Millisecond
+	}
+	if limit > 2000*time.Millisecond {
+		return 2000 * time.Millisecond
+	}
+	return limit
+}
+
+// adaptiveBufferedFlushDelay returns how long the server waits for any inbound
+// peer traffic (ACK or next request) after a small (<4 KiB) downlink write on
+// a BufferedDownlink carrier before emitting a FlushPad. Waiting >=3*SRTT
+// (clamped to [250ms, 400ms]) avoids bloating normal streaming CDNs (like
+// Cloudflare) while still flushing genuinely 4 KiB-buffered edges well under 1s.
+func adaptiveBufferedFlushDelay(srtt time.Duration) time.Duration {
+	if srtt <= 0 {
+		return bufferedDownlinkMinFlushDelay
+	}
+	d := 3 * srtt
+	if d < bufferedDownlinkMinFlushDelay {
+		return bufferedDownlinkMinFlushDelay
+	}
+	if d > bufferedDownlinkMaxFlushDelay {
+		return bufferedDownlinkMaxFlushDelay
+	}
+	return d
+}
+
+// adaptiveBufferedNativeSilence returns how long a BufferedDownlink carrier
+// with carrier.Pinger stays silent before triggering a non-destructive H2 PING.
+func adaptiveBufferedNativeSilence(srtt time.Duration, activeDownload bool) time.Duration {
+	if activeDownload {
+		if srtt <= 0 {
+			return 800 * time.Millisecond
+		}
+		limit := 6 * srtt
+		if limit < 800*time.Millisecond {
+			return 800 * time.Millisecond
+		}
+		if limit > 1500*time.Millisecond {
+			return 1500 * time.Millisecond
+		}
+		return limit
+	}
+	if srtt <= 0 {
+		return 1000 * time.Millisecond
+	}
+	limit := 8 * srtt
+	if limit < 1000*time.Millisecond {
+		return 1000 * time.Millisecond
+	}
+	if limit > 2000*time.Millisecond {
+		return 2000 * time.Millisecond
+	}
+	return limit
+}
+
 func adaptiveSilenceLimit(srtt time.Duration, asyncStorage bool) time.Duration {
 	if asyncStorage {
 		if srtt <= 0 {
@@ -381,7 +455,7 @@ func adaptiveSilenceLimit(srtt time.Duration, asyncStorage bool) time.Duration {
 	return limit
 }
 
-func adaptiveStallTimeout(srtt time.Duration, asyncStorage bool) time.Duration {
+func adaptiveStallTimeout(srtt time.Duration, asyncStorage, bufferedDownlink bool) time.Duration {
 	if asyncStorage {
 		if srtt <= 0 {
 			return defaultAsyncMinStallTimeout
@@ -392,6 +466,19 @@ func adaptiveStallTimeout(srtt time.Duration, asyncStorage bool) time.Duration {
 		}
 		if limit > defaultAsyncMaxStallTimeout {
 			return defaultAsyncMaxStallTimeout
+		}
+		return limit
+	}
+	if bufferedDownlink {
+		if srtt <= 0 {
+			return defaultBufferedMinStallTimeout
+		}
+		limit := 12 * srtt
+		if limit < defaultBufferedMinStallTimeout {
+			return defaultBufferedMinStallTimeout
+		}
+		if limit > defaultBufferedMaxStallTimeout {
+			return defaultBufferedMaxStallTimeout
 		}
 		return limit
 	}
@@ -448,35 +535,42 @@ type Session struct {
 	nextStreamID  uint32
 	nextUDPFlowID uint32
 
-	dial            LinkDialer
-	poolSize        int
-	startTimeout    time.Duration
-	split           bool
-	drainCfg        DrainConfig
-	idlePoolTimeout time.Duration
-	pingEvery       time.Duration
-	scanEvery       time.Duration
-	frozenSilence   time.Duration
-	replyBlackhole  time.Duration
-	poolDialStagger time.Duration
-	stallAckTimeout time.Duration
-	udpIdleTimeout  time.Duration
-	accept          func(s *Stream)
-	acceptUDP       func(f *UDPFlow)
-	registry        *ServerRegistry
-	userName        string
-	userStats       *userCounters
+	dial                 LinkDialer
+	poolSize             int
+	startTimeout         time.Duration
+	split                bool
+	drainCfg             DrainConfig
+	idlePoolTimeout      time.Duration
+	pingEvery            time.Duration
+	scanEvery            time.Duration
+	frozenSilence        time.Duration
+	replyBlackhole       time.Duration
+	customReplyBlackhole bool
+	poolDialStagger      time.Duration
+	stallAckTimeout      time.Duration
+	udpIdleTimeout       time.Duration
+	accept               func(s *Stream)
+	acceptUDP            func(f *UDPFlow)
+	registry             *ServerRegistry
+	userName             string
+	userStats            *userCounters
 
-	replenishNow  chan struct{}
-	drainNow      chan struct{}
-	ackWake       chan struct{}
-	watchWake     chan struct{}
-	pingWake      chan struct{}
-	ackSleeping   atomic.Bool
-	watchSleeping atomic.Bool
-	asyncStorage  atomic.Bool
-	closedFlag    atomic.Bool
-	pingerStarted bool
+	replenishNow        chan struct{}
+	drainNow            chan struct{}
+	ackWake             chan struct{}
+	watchWake           chan struct{}
+	pingWake            chan struct{}
+	ackSleeping         atomic.Bool
+	watchSleeping       atomic.Bool
+	asyncStorage        atomic.Bool
+	closedFlag          atomic.Bool
+	peerKickClose       atomic.Bool
+	cleanIdleScaledDown atomic.Bool
+	pingerStarted       bool
+
+	dialErrMu    sync.Mutex // leaf lock: never acquire another lock while holding
+	lastDialErr  error
+	fatalDialErr error
 
 	lastActivityNs         atomic.Int64
 	lastStreamActivityNs   atomic.Int64
@@ -572,10 +666,13 @@ func NewClientSession(parent context.Context, cfg ClientConfig) (*Session, error
 		s.frozenSilence = 0
 	}
 	s.replyBlackhole = cfg.ReplyBlackholeSilence
-	if s.replyBlackhole == 0 {
+	switch {
+	case s.replyBlackhole == 0:
 		s.replyBlackhole = defaultReplyBlackholeSilence
-	} else if s.replyBlackhole < 0 {
+	case s.replyBlackhole < 0:
 		s.replyBlackhole = 0
+	default:
+		s.customReplyBlackhole = true
 	}
 	if cfg.PoolDialStagger == 0 {
 		s.poolDialStagger = defaultPoolDialStagger
@@ -622,13 +719,75 @@ func (s *Session) Start() error {
 		if len(*s.snap.Load()) > 0 {
 			return nil
 		}
+		if ferr := s.getFatalDialErr(); ferr != nil {
+			_ = s.Close()
+			return fmt.Errorf("xwall mux: initial link pool did not come up: %w", ferr)
+		}
 		select {
 		case <-s.done:
+			if ferr := s.getFatalDialErr(); ferr != nil {
+				return fmt.Errorf("xwall mux: initial link pool did not come up: %w", ferr)
+			}
 			return ErrSessionClosed
 		case <-time.After(10 * time.Millisecond):
 		}
 	}
+	if ferr := s.getFatalDialErr(); ferr != nil {
+		return fmt.Errorf("xwall mux: initial link pool did not come up: %w", ferr)
+	}
+	if lerr := s.getLastDialErr(); lerr != nil {
+		return fmt.Errorf("xwall mux: initial link pool did not come up: %w", lerr)
+	}
 	return errors.New("xwall mux: initial link pool did not come up")
+}
+
+func (s *Session) setLastDialErr(err error, fatal bool) {
+	s.dialErrMu.Lock()
+	s.lastDialErr = err
+	if fatal && s.fatalDialErr == nil {
+		s.fatalDialErr = err
+	}
+	s.dialErrMu.Unlock()
+}
+
+func (s *Session) clearLastDialErr() {
+	s.dialErrMu.Lock()
+	s.lastDialErr = nil
+	s.dialErrMu.Unlock()
+}
+
+func (s *Session) getLastDialErr() error {
+	s.dialErrMu.Lock()
+	err := s.lastDialErr
+	s.dialErrMu.Unlock()
+	return err
+}
+
+func (s *Session) getFatalDialErr() error {
+	s.dialErrMu.Lock()
+	err := s.fatalDialErr
+	s.dialErrMu.Unlock()
+	return err
+}
+
+func isPermanentDialErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, carrier.ErrPermanent) {
+		return true
+	}
+	var (
+		uaErr x509.UnknownAuthorityError
+		ciErr x509.CertificateInvalidError
+		hnErr x509.HostnameError
+		srErr x509.SystemRootsError
+	)
+	return errors.As(err, &uaErr) || errors.As(err, &ciErr) || errors.As(err, &hnErr) || errors.As(err, &srErr)
+}
+
+func isAuthRejectedDialErr(err error) bool {
+	return err != nil && errors.Is(err, carrier.ErrAuthRejected)
 }
 
 // SessionID returns the session's 64-bit random identifier.
@@ -676,11 +835,23 @@ func (s *Session) Close() error {
 		done <-chan struct{}
 	}
 	links := make([]carrier.Link, 0, len(s.links))
+	notifyLinks := make([]carrier.Link, 0, len(s.links))
+	abortLinks := make([]carrier.Link, 0, len(s.links))
 	writers := make([]closeWriter, 0, len(s.links))
+	wantSessClose := s.isClient || s.peerKickClose.Load()
+	hasAsyncWriter := false
 	for _, sc := range s.links {
 		if !sc.dead.Load() && !sc.peerSessionClosed.Load() {
-			sc.wantSessionClose.Store(true)
+			if wantSessClose {
+				sc.wantSessionClose.Store(true)
+			}
 			sc.wantCloseNotify.Store(true)
+			notifyLinks = append(notifyLinks, sc.link)
+			if sc.caps.AsyncStorage {
+				hasAsyncWriter = true
+			}
+		} else if !sc.dead.Load() && sc.peerSessionClosed.Load() {
+			abortLinks = append(abortLinks, sc.link)
 		}
 		sc.queue.close()
 		links = append(links, sc.link)
@@ -692,7 +863,22 @@ func (s *Session) Close() error {
 	}
 	s.mu.Unlock()
 
-	deadline := time.NewTimer(150 * time.Millisecond)
+	for _, l := range abortLinks {
+		if ca, ok := l.(carrier.ClosingAborter); ok {
+			ca.AbortClose()
+		}
+	}
+	for _, l := range notifyLinks {
+		if cn, ok := l.(carrier.ClosingNotifier); ok {
+			cn.BeginClose()
+		}
+	}
+
+	writerWait := 150 * time.Millisecond
+	if hasAsyncWriter {
+		writerWait = 3 * time.Second
+	}
+	deadline := time.NewTimer(writerWait)
 	timedOut := false
 	remIdx := 0
 	for i, w := range writers {
@@ -730,6 +916,21 @@ func (s *Session) Close() error {
 			}
 		}
 		grace.Stop()
+	}
+
+	// If any writerLoop exited cleanly before Close() set wantCloseNotify (for
+	// example, due to an external context race while idle), seal and enqueue
+	// close_notify directly now that writerLoop has terminated.
+	var fallbackEnvBuf [crypto.EnvelopeOverhead]byte
+	for _, w := range writers {
+		if w.sc.dead.Load() || !w.sc.wantCloseNotify.Load() || w.sc.sealerBroken.Load() {
+			continue
+		}
+		select {
+		case <-w.done:
+			s.sendCloseNotify(w.sc, fallbackEnvBuf[:])
+		default:
+		}
 	}
 
 	s.cancel()
@@ -1135,7 +1336,29 @@ func (s *Session) attachLinkWithRTT(lnk carrier.Link, id uint32, role crypto.Soc
 
 	s.mu.Lock()
 	if s.closed {
+		wantSessClose := s.isClient || s.peerKickClose.Load()
 		s.mu.Unlock()
+		if wantSessClose && sealer != nil && role != crypto.RoleDownlinkOnly {
+			var closeBuf [crypto.EnvelopeOverhead]byte
+			if env, serr := crypto.SealEnvelopeSessionClose(sealer, closeBuf[:]); serr == nil {
+				if cn, ok := lnk.(carrier.ClosingNotifier); ok {
+					cn.BeginClose()
+				}
+				timeout := 200 * time.Millisecond
+				if caps.AsyncStorage {
+					timeout = 5 * time.Second
+				}
+				cctx, cancel := context.WithTimeout(context.Background(), timeout)
+				_ = lnk.SendBatch(cctx, env)
+				cancel()
+			}
+		}
+		if sealer != nil {
+			sealer.ClearKeys()
+		}
+		if opener != nil {
+			opener.ClearKeys()
+		}
 		_ = lnk.Close()
 		return ErrSessionClosed
 	}
@@ -1172,6 +1395,7 @@ func (s *Session) attachLinkWithRTT(lnk carrier.Link, id uint32, role crypto.Soc
 		}
 	}
 	s.links[id] = sc
+	s.cleanIdleScaledDown.Store(false)
 	s.recalcAsyncStorageLocked()
 	s.publishSnapshotLocked()
 	s.wg.Add(2)
@@ -2480,9 +2704,9 @@ func (s *Session) readerLoop(sc *linkConn) {
 			return
 		}
 		if closeNotify {
-			if sessionClose && !s.isClient {
+			if sessionClose {
 				sc.peerSessionClosed.Store(true)
-				if s.registry != nil {
+				if !s.isClient && s.registry != nil {
 					s.registry.closeSessionByPeerAsync(s)
 				} else {
 					go func() { _ = s.Close() }()
@@ -2490,6 +2714,9 @@ func (s *Session) readerLoop(sc *linkConn) {
 				return
 			}
 			s.killLink(sc)
+			if !s.isClient && s.liveLinkCount() == 0 && s.StreamCount() == 0 && s.UDPFlowCount() == 0 {
+				s.cleanIdleScaledDown.Store(true)
+			}
 			return
 		}
 	}
@@ -2668,6 +2895,9 @@ func (s *Session) writerLoop(sc *linkConn) {
 	coalesceTimer := time.NewTimer(time.Hour)
 	coalesceTimer.Stop()
 	defer coalesceTimer.Stop()
+	bufferedSmallBytes := 0
+	lastSmallWriteNs := int64(0)
+	needServerFlushPad := !s.isClient && sc.caps.BufferedDownlink
 
 	for {
 		if sc.dead.Load() {
@@ -2693,6 +2923,69 @@ func (s *Session) writerLoop(sc *linkConn) {
 				}
 				return
 			default:
+			}
+			if wait < 0 && needServerFlushPad && bufferedSmallBytes > 0 &&
+				(sc.sealer.Limit() == 0 || sc.sealer.Seq()+64 < sc.sealer.Limit()) {
+				// If the peer has already acknowledged our downlink writes,
+				// the downlink is flowing and not stuck in a size-based edge
+				// buffer; skip FlushPad to avoid wire bloat.
+				if sc.firstUnackedWriteNs.Load() == 0 {
+					bufferedSmallBytes = 0
+					lastSmallWriteNs = 0
+				} else {
+					flushDelay := adaptiveBufferedFlushDelay(time.Duration(sc.srttNs.Load()))
+					if elapsed := time.Duration(monoNowNs() - lastSmallWriteNs); elapsed < flushDelay {
+						coalesceTimer.Reset(flushDelay - elapsed)
+						select {
+						case <-sc.queue.notify:
+							coalesceTimer.Stop()
+							continue
+						case <-s.done:
+							coalesceTimer.Stop()
+							if !sc.dead.Load() && sc.wantCloseNotify.Load() {
+								s.sendCloseNotify(sc, envBuf)
+							}
+							return
+						case <-coalesceTimer.C:
+						}
+					}
+					if sc.dead.Load() || sc.queue.isClosed() {
+						continue
+					}
+					if sc.firstUnackedWriteNs.Load() == 0 {
+						bufferedSmallBytes = 0
+						lastSmallWriteNs = 0
+						continue
+					}
+					targetPad := bufferedDownlinkFlushBytes - bufferedSmallBytes
+					bufferedSmallBytes = 0
+					lastSmallWriteNs = 0
+					padEnv, perr := crypto.SealEnvelopeFlushPad(sc.sealer, targetPad, maxBatch, envBuf)
+					if perr != nil {
+						if errors.Is(perr, crypto.ErrNonceExhausted) || errors.Is(perr, crypto.ErrRecordLimitReached) {
+							s.recordNonceExhausted()
+						}
+						s.killLink(sc)
+						return
+					}
+					sendCtx, cancelSend := context.WithTimeout(s.ctx, writeTimeout)
+					sc.writeInFlightSinceNs.Store(monoNowNs())
+					s.wakeWatch()
+					serr := sc.link.SendBatch(sendCtx, padEnv)
+					sc.writeInFlightSinceNs.Store(0)
+					cancelSend()
+					if serr != nil {
+						sc.sealerBroken.Store(true)
+						s.killLink(sc)
+						return
+					}
+					sc.bytesOut.Add(int64(len(padEnv)))
+					if s.userStats != nil {
+						s.userStats.bytesOut.Add(int64(len(padEnv)))
+					}
+					sc.lastWriteNs.Store(monoNowNs())
+					continue
+				}
 			}
 			if wait < 0 {
 				select {
@@ -2751,6 +3044,7 @@ func (s *Session) writerLoop(sc *linkConn) {
 		}
 		cancelSend()
 		if err != nil {
+			sc.sealerBroken.Store(true)
 			// On the server side, give readerLoop a brief window to drain any
 			// already-buffered inbound EnvelopeFlagSessionClose before force-closing.
 			// On clients (which never process SessionClose), kill immediately so
@@ -2775,6 +3069,19 @@ func (s *Session) writerLoop(sc *linkConn) {
 			s.userStats.bytesOut.Add(int64(len(envelope)))
 		}
 		nowNs := monoNowNs()
+		if needServerFlushPad {
+			if len(envelope) >= bufferedDownlinkFlushBytes {
+				bufferedSmallBytes = 0
+				lastSmallWriteNs = 0
+			} else if hasData {
+				bufferedSmallBytes += len(envelope)
+				lastSmallWriteNs = nowNs
+				if bufferedSmallBytes >= bufferedDownlinkFlushBytes {
+					bufferedSmallBytes = 0
+					lastSmallWriteNs = 0
+				}
+			}
+		}
 		sc.lastWriteNs.Store(nowNs)
 		if s.isClient {
 			s.lastActivityNs.Store(nowNs)
@@ -2844,7 +3151,11 @@ func (s *Session) sendCloseNotify(sc *linkConn, envBuf []byte) {
 	if err != nil {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	timeout := 200 * time.Millisecond
+	if sc.caps.AsyncStorage {
+		timeout = 5 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	_ = sc.link.SendBatch(ctx, envelope)
 	cancel()
 }
@@ -3179,12 +3490,14 @@ func (s *Session) effectiveStallTimeout(st *Stream) time.Duration {
 	}
 	var srttNs int64
 	async := false
+	buffered := false
 	st.mu.Lock()
 	pin := st.pinConn
 	st.mu.Unlock()
 	if pin != nil {
 		srttNs = pin.srttNs.Load()
 		async = pin.caps.AsyncStorage
+		buffered = pin.caps.BufferedDownlink
 	}
 	if srttNs <= 0 {
 		for _, sc := range *s.snap.Load() {
@@ -3195,15 +3508,23 @@ func (s *Session) effectiveStallTimeout(st *Stream) time.Duration {
 				if sc.caps.AsyncStorage {
 					async = true
 				}
+				if sc.caps.BufferedDownlink {
+					buffered = true
+				}
 			}
 		}
 	}
-	return adaptiveStallTimeout(time.Duration(srttNs), async)
+	return adaptiveStallTimeout(time.Duration(srttNs), async, buffered)
 }
 
 func (s *Session) effectiveSilenceLimit(sc *linkConn) time.Duration {
 	if s.frozenSilence > 0 {
 		return s.frozenSilence
+	}
+	if sc.caps.BufferedDownlink && !sc.caps.AsyncStorage {
+		if _, hasPinger := sc.link.(carrier.Pinger); !hasPinger {
+			return defaultBufferedReplySilence
+		}
 	}
 	return adaptiveSilenceLimit(time.Duration(sc.srttNs.Load()), sc.caps.AsyncStorage)
 }
@@ -3254,7 +3575,13 @@ func buildPingPayload(sc *linkConn, nowMonoNs int64, split bool) [16]byte {
 }
 
 func (s *Session) probeLinkNativeOrPing(sc *linkConn, nowNs int64) bool {
-	if pinger, ok := sc.link.(carrier.Pinger); ok && sc.h2PingOkStreak.Load() == 0 {
+	bufferedWindow := defaultBufferedReplySilence
+	if s.customReplyBlackhole && s.replyBlackhole > 0 {
+		bufferedWindow = s.replyBlackhole
+	}
+	useNative := sc.h2PingOkStreak.Load() == 0 ||
+		(sc.caps.BufferedDownlink && nowNs-sc.lastRecvNs.Load() < int64(bufferedWindow))
+	if pinger, ok := sc.link.(carrier.Pinger); ok && useNative {
 		if !sc.nativePinging.CompareAndSwap(false, true) {
 			return false
 		}
@@ -3263,6 +3590,9 @@ func (s *Session) probeLinkNativeOrPing(sc *linkConn, nowNs int64) bool {
 			defer s.wg.Done()
 			defer sc.nativePinging.Store(false)
 			probeTimeout := adaptiveBlackholeProbeTimeout(time.Duration(sc.srttNs.Load()))
+			if sc.caps.BufferedDownlink && s.frozenSilence == 0 && !s.customReplyBlackhole {
+				probeTimeout = adaptiveNativeProbeTimeout(time.Duration(sc.srttNs.Load()))
+			}
 			if s.frozenSilence > 0 && s.frozenSilence < probeTimeout {
 				probeTimeout = max(s.frozenSilence, 200*time.Millisecond)
 			}
@@ -3282,11 +3612,14 @@ func (s *Session) probeLinkNativeOrPing(sc *linkConn, nowNs int64) bool {
 			}
 			// Hop-by-hop H2 PING only verifies client <-> edge (CDN/Nginx), not
 			// edge <-> xwall. Never advance sc.lastRecvNs here; escalate to an
-			// E2E mux FramePing on the next probe if no real E2E bytes arrive.
+			// E2E mux FramePing once the native liveness window is exhausted.
 			curNs := monoNowNs()
 			sc.h2PingOkStreak.Add(1)
 			sc.suspectFrozen.Store(false)
 			cooldown := probeTimeout
+			if sc.caps.BufferedDownlink && cooldown < 2500*time.Millisecond {
+				cooldown = 2500 * time.Millisecond
+			}
 			if s.replyBlackhole > 0 && s.replyBlackhole < cooldown {
 				cooldown = s.replyBlackhole
 			}
@@ -3315,7 +3648,11 @@ func (s *Session) probeTxLink(sc *linkConn, refFirst int64, isWriteInFlight bool
 	if !ok {
 		return false
 	}
-	if !isWriteInFlight && sc.writeInFlightSinceNs.Load() == 0 && sc.txH2PingOkCount.Load() >= maxTxH2PingDeferrals {
+	maxDeferrals := int32(maxTxH2PingDeferrals)
+	if sc.caps.BufferedDownlink {
+		maxDeferrals = 16
+	}
+	if !isWriteInFlight && sc.writeInFlightSinceNs.Load() == 0 && sc.txH2PingOkCount.Load() >= maxDeferrals {
 		return false
 	}
 	if !sc.txProbeInFlight.CompareAndSwap(false, true) {
@@ -3419,13 +3756,15 @@ func (s *Session) watchdog() {
 						if probeAt == 0 {
 							if elapsed >= limit/2 && sc.probeSentNs.CompareAndSwap(0, now) {
 								if sc.firstUnackedWriteNs.Load() == first {
-									inline := buildPingPayload(sc, now, s.split)
-									sc.queue.push(qframe{
-										typ:       framePing,
-										streamID:  0,
-										inlineLen: 8,
-										inline:    inline,
-									})
+									if !sc.caps.BufferedDownlink || sc.txH2PingOkCount.Load() == 0 {
+										inline := buildPingPayload(sc, now, s.split)
+										sc.queue.push(qframe{
+											typ:       framePing,
+											streamID:  0,
+											inlineLen: 8,
+											inline:    inline,
+										})
+									}
 									s.probeTxLink(sc, first, false)
 								} else {
 									sc.probeSentNs.CompareAndSwap(now, 0)
@@ -3497,8 +3836,23 @@ func (s *Session) watchdog() {
 							thresh = dlThresh
 						}
 					}
+					if sc.caps.BufferedDownlink && s.frozenSilence == 0 && !s.customReplyBlackhole {
+						if _, hasPinger := sc.link.(carrier.Pinger); hasPinger {
+							willUseNative := sc.h2PingOkStreak.Load() == 0 ||
+								now-sc.lastRecvNs.Load() < int64(defaultBufferedReplySilence)
+							if willUseNative {
+								nativeThresh := adaptiveBufferedNativeSilence(time.Duration(sc.srttNs.Load()), activeDownload)
+								if thresh == 0 || nativeThresh < thresh {
+									thresh = nativeThresh
+								}
+							}
+						}
+					}
 					if thresh > 0 {
 						probeTimeout := adaptiveBlackholeProbeTimeout(time.Duration(sc.srttNs.Load()))
+						if sc.caps.BufferedDownlink && !sc.nativePinging.Load() && s.frozenSilence == 0 && probeTimeout < defaultBufferedE2EProbeTimeout {
+							probeTimeout = defaultBufferedE2EProbeTimeout
+						}
 						if s.frozenSilence > 0 && s.frozenSilence < probeTimeout {
 							probeTimeout = max(s.frozenSilence, 200*time.Millisecond)
 						}
@@ -3670,7 +4024,10 @@ func (s *Session) poolReplenisher() {
 	drainTick := time.NewTicker(drainEvery)
 	defer drainTick.Stop()
 	hasDialedOnce := false
+	hasConnectedOnce := false
 	consecutiveFails := 0
+	consecutiveAuthRejects := 0
+	const maxConsecutiveAuthRejects = 3
 	for {
 		select {
 		case <-s.done:
@@ -3715,11 +4072,34 @@ func (s *Session) poolReplenisher() {
 			hasDialedOnce = true
 			lnk, sealer, opener, rtt, err := s.dialLink(s.ctx, needRole)
 			if err != nil {
+				if s.closedFlag.Load() || s.ctx.Err() != nil {
+					return
+				}
 				consecutiveFails++
-				var wait time.Duration
-				if s.liveLinkCount() == 0 && (s.StreamCount() > 0 || s.UDPFlowCount() > 0) {
-					wait = activeOutageDialBackoff(consecutiveFails)
+				if isPermanentDialErr(err) && s.liveLinkCount() == 0 {
+					s.setLastDialErr(err, true)
+					go func() { _ = s.Close() }()
+					return
+				}
+				isAuthRej := isAuthRejectedDialErr(err)
+				if isAuthRej {
+					consecutiveAuthRejects++
+					if s.liveLinkCount() == 0 && consecutiveAuthRejects >= maxConsecutiveAuthRejects {
+						s.setLastDialErr(err, !hasConnectedOnce)
+						go func() { _ = s.Close() }()
+						return
+					}
 				} else {
+					consecutiveAuthRejects = 0
+				}
+				s.setLastDialErr(err, false)
+				var wait time.Duration
+				switch {
+				case isAuthRej && s.liveLinkCount() == 0:
+					wait = 150 * time.Millisecond
+				case s.liveLinkCount() == 0 && (s.StreamCount() > 0 || s.UDPFlowCount() > 0):
+					wait = activeOutageDialBackoff(consecutiveFails)
+				default:
 					wait = dialBackoff(consecutiveFails)
 					if consecutiveFails == 1 && s.liveLinkCount() == 0 {
 						wait = 100 * time.Millisecond
@@ -3736,9 +4116,12 @@ func (s *Session) poolReplenisher() {
 				break
 			}
 			consecutiveFails = 0
+			consecutiveAuthRejects = 0
+			s.clearLastDialErr()
 			if aerr := s.attachLinkWithRTT(lnk, lnk.ID(), needRole, sealer, opener, rtt); aerr != nil {
 				break
 			}
+			hasConnectedOnce = true
 		}
 		s.drainScan()
 	}
@@ -4135,6 +4518,7 @@ func (r *ServerRegistry) DetachUserSessions(name string, removeStats bool) []*Se
 	var kicked []*Session
 	for key, sess := range r.sessions {
 		if key.user == name {
+			sess.peerKickClose.Store(true)
 			r.recordClosedSessionLocked(key, nowNs)
 			delete(r.sessions, key)
 			kicked = append(kicked, sess)
@@ -4754,7 +5138,9 @@ func (r *ServerRegistry) reapOnce(nowNs int64) {
 	for id, sess := range r.sessions {
 		idle := time.Duration(nowNs - sess.lastActivityNs.Load())
 		if idle >= r.idleTimeout || (sess.liveLinkCount() == 0 && idle >= zeroGrace) {
-			r.recordClosedSessionLocked(id, nowNs)
+			if idle >= r.idleTimeout || !sess.cleanIdleScaledDown.Load() {
+				r.recordClosedSessionLocked(id, nowNs)
+			}
 			delete(r.sessions, id)
 			if cnt := r.userSessions[id.user] - 1; cnt > 0 {
 				r.userSessions[id.user] = cnt

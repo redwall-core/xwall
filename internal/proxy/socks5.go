@@ -43,23 +43,51 @@ const (
 	addrIPv6   = 0x04
 )
 
+// SessionProvider returns an active client mux.Session for inbound proxy
+// requests. When prev is non-nil, the caller observed mux.ErrSessionClosed on
+// prev and requests a freshly established replacement session (for example,
+// after an admin kick closed the previous SessionID).
+type SessionProvider func(ctx context.Context, prev *mux.Session) (*mux.Session, error)
+
 // ListenAndServe binds a local TCP listener on listenAddr and serves both
 // SOCKS5 (RFC 1928, No-Auth CONNECT) and HTTP CONNECT requests over sess until
 // ctx is cancelled.
 func ListenAndServe(ctx context.Context, listenAddr string, sess *mux.Session) error {
+	return ListenAndServeProvider(ctx, listenAddr, staticSessionProvider(sess))
+}
+
+// ListenAndServeProvider binds a local TCP listener on listenAddr and serves
+// SOCKS5 and HTTP CONNECT requests using getSess to obtain or refresh the
+// underlying mux.Session.
+func ListenAndServeProvider(ctx context.Context, listenAddr string, getSess SessionProvider) error {
 	var lc net.ListenConfig
 	lc.SetMultipathTCP(false)
 	ln, err := lc.Listen(ctx, "tcp", listenAddr)
 	if err != nil {
 		return fmt.Errorf("xwall proxy: listen %s: %w", listenAddr, err)
 	}
-	return Serve(ctx, ln, sess)
+	return ServeProvider(ctx, ln, getSess)
+}
+
+func staticSessionProvider(sess *mux.Session) SessionProvider {
+	return func(_ context.Context, prev *mux.Session) (*mux.Session, error) {
+		if prev != nil || sess == nil {
+			return nil, mux.ErrSessionClosed
+		}
+		return sess, nil
+	}
 }
 
 // Serve accepts local TCP connections from ln and proxies SOCKS5 and HTTP
 // CONNECT tunnels over sess until ctx is cancelled or ln fails. All active
 // connection goroutines drain before Serve returns.
 func Serve(ctx context.Context, ln net.Listener, sess *mux.Session) error {
+	return ServeProvider(ctx, ln, staticSessionProvider(sess))
+}
+
+// ServeProvider accepts local TCP connections from ln and proxies SOCKS5 and
+// HTTP CONNECT tunnels using getSess until ctx is cancelled or ln fails.
+func ServeProvider(ctx context.Context, ln net.Listener, getSess SessionProvider) error {
 	stopDone := make(chan struct{})
 	go func() {
 		select {
@@ -82,7 +110,7 @@ func Serve(ctx context.Context, ln net.Listener, sess *mux.Session) error {
 		wg.Add(1)
 		go func(c net.Conn) {
 			defer wg.Done()
-			handleLocalConn(ctx, c, sess)
+			handleLocalConn(ctx, c, getSess)
 		}(conn)
 	}
 
@@ -121,7 +149,7 @@ func acceptWithBackoff(ctx context.Context, ln net.Listener, tempDelay *time.Dur
 
 // handleLocalConn inspects the first byte on an accepted local connection to
 // dispatch between SOCKS5 (0x05) and HTTP CONNECT.
-func handleLocalConn(ctx context.Context, conn net.Conn, sess *mux.Session) {
+func handleLocalConn(ctx context.Context, conn net.Conn, getSess SessionProvider) {
 	defer func() { _ = conn.Close() }()
 
 	if err := conn.SetDeadline(time.Now().Add(localHandshakeTimeout)); err != nil {
@@ -135,9 +163,9 @@ func handleLocalConn(ctx context.Context, conn net.Conn, sess *mux.Session) {
 
 	switch {
 	case first[0] == socks5Version:
-		handleSOCKS5(ctx, br, conn, sess)
+		handleSOCKS5(ctx, br, conn, getSess)
 	case isASCIIAlpha(first[0]):
-		handleHTTPConnect(ctx, br, conn, sess)
+		handleHTTPConnect(ctx, br, conn, getSess)
 	default:
 		return
 	}
@@ -145,7 +173,7 @@ func handleLocalConn(ctx context.Context, conn net.Conn, sess *mux.Session) {
 
 // handleSOCKS5 negotiates RFC 1928 No-Auth CONNECT and bridges the resulting
 // mux stream with the local connection.
-func handleSOCKS5(ctx context.Context, br *bufio.Reader, conn net.Conn, sess *mux.Session) {
+func handleSOCKS5(ctx context.Context, br *bufio.Reader, conn net.Conn, getSess SessionProvider) {
 	var greeting [2]byte
 	if _, err := io.ReadFull(br, greeting[:]); err != nil {
 		return
@@ -187,7 +215,17 @@ func handleSOCKS5(ctx context.Context, br *bufio.Reader, conn net.Conn, sess *mu
 			return
 		}
 		initial := readBuffered(br)
+		sess, err := getSess(ctx, nil)
+		if err != nil {
+			_ = writeFull(conn, socks5Reply(socks5RepGeneralFailure))
+			return
+		}
 		stream, err := sess.OpenStream(target, initial)
+		if errors.Is(err, mux.ErrSessionClosed) && ctx.Err() == nil {
+			if sess2, serr := getSess(ctx, sess); serr == nil && sess2 != nil {
+				stream, err = sess2.OpenStream(target, initial)
+			}
+		}
 		if err != nil {
 			_ = writeFull(conn, socks5Reply(socks5RepGeneralFailure))
 			return
@@ -203,7 +241,7 @@ func handleSOCKS5(ctx context.Context, br *bufio.Reader, conn net.Conn, sess *mu
 
 		bridgeStream(ctx, br, conn, stream)
 	case socks5CmdUDPAssociate:
-		handleSOCKS5UDPAssociate(ctx, br, conn, reqHdr[3], sess)
+		handleSOCKS5UDPAssociate(ctx, br, conn, reqHdr[3], getSess)
 	default:
 		_ = writeFull(conn, socks5Reply(socks5RepCmdNotSupported))
 		return
@@ -214,7 +252,7 @@ func handleSOCKS5(ctx context.Context, br *bufio.Reader, conn net.Conn, sess *mu
 // host IP as the SOCKS5 TCP listener, bridges datagrams over a FullCone
 // mux.UDPFlow, and closes the local UDP socket + flow immediately when the
 // control TCP connection closes.
-func handleSOCKS5UDPAssociate(ctx context.Context, br *bufio.Reader, conn net.Conn, atyp byte, sess *mux.Session) {
+func handleSOCKS5UDPAssociate(ctx context.Context, br *bufio.Reader, conn net.Conn, atyp byte, getSess SessionProvider) {
 	requestedTarget, ok := readSOCKS5Target(br, atyp)
 	if !ok {
 		_ = writeFull(conn, socks5Reply(socks5RepAddrNotSupported))
@@ -263,7 +301,18 @@ func handleSOCKS5UDPAssociate(ctx context.Context, br *bufio.Reader, conn net.Co
 		return
 	}
 
+	sess, err := getSess(ctx, nil)
+	if err != nil {
+		_ = localUDP.Close()
+		_ = writeFull(conn, socks5Reply(socks5RepGeneralFailure))
+		return
+	}
 	flow, err := sess.OpenUDPFlow()
+	if errors.Is(err, mux.ErrSessionClosed) && ctx.Err() == nil {
+		if sess2, serr := getSess(ctx, sess); serr == nil && sess2 != nil {
+			flow, err = sess2.OpenUDPFlow()
+		}
+	}
 	if err != nil {
 		_ = localUDP.Close()
 		_ = writeFull(conn, socks5Reply(socks5RepGeneralFailure))
@@ -404,6 +453,19 @@ func ParseSOCKS5UDPHeader(pkt []byte) (addrPrefix, payload []byte, ok bool) {
 	if len(addrPrefix) < 2 || binary.BigEndian.Uint16(addrPrefix[len(addrPrefix)-2:]) == 0 {
 		return nil, nil, false
 	}
+	switch addrPrefix[0] {
+	case addrIPv6:
+		var a16 [16]byte
+		copy(a16[:], addrPrefix[1:17])
+		if netip.AddrFrom16(a16).Is4In6() {
+			return nil, nil, false
+		}
+	case addrDomain:
+		host := strings.TrimSpace(string(addrPrefix[2 : 2+int(addrPrefix[1])]))
+		if addr, err := netip.ParseAddr(host); err == nil && addr.Is4In6() {
+			return nil, nil, false
+		}
+	}
 	payload = pkt[3+addrLen:]
 	if len(payload) > wire.MaxUDPPayload {
 		return nil, nil, false
@@ -433,9 +495,13 @@ func readSOCKS5Target(br *bufio.Reader, atyp byte) (mux.Target, bool) {
 		if _, err := io.ReadFull(br, buf); err != nil {
 			return mux.Target{}, false
 		}
+		host := string(buf[:dlen])
+		if addr, perr := netip.ParseAddr(strings.TrimSpace(host)); perr == nil && addr.Is4In6() {
+			return mux.Target{}, false
+		}
 		return mux.Target{
 			AddrType: addrDomain,
-			Host:     string(buf[:dlen]),
+			Host:     host,
 			Port:     binary.BigEndian.Uint16(buf[dlen : int(dlen)+2]),
 		}, true
 	case addrIPv6:
@@ -443,9 +509,15 @@ func readSOCKS5Target(br *bufio.Reader, atyp byte) (mux.Target, bool) {
 		if _, err := io.ReadFull(br, buf[:]); err != nil {
 			return mux.Target{}, false
 		}
+		var a16 [16]byte
+		copy(a16[:], buf[:16])
+		addr := netip.AddrFrom16(a16)
+		if addr.Is4In6() {
+			return mux.Target{}, false
+		}
 		return mux.Target{
 			AddrType: addrIPv6,
-			Host:     net.IP(buf[:16]).String(),
+			Host:     addr.String(),
 			Port:     binary.BigEndian.Uint16(buf[16:18]),
 		}, true
 	default:
@@ -454,7 +526,7 @@ func readSOCKS5Target(br *bufio.Reader, atyp byte) (mux.Target, bool) {
 }
 
 // handleHTTPConnect parses an HTTP CONNECT request and bridges the tunnel.
-func handleHTTPConnect(ctx context.Context, br *bufio.Reader, conn net.Conn, sess *mux.Session) {
+func handleHTTPConnect(ctx context.Context, br *bufio.Reader, conn net.Conn, getSess SessionProvider) {
 	target, status, err := ReadHTTPConnectTarget(br)
 	if err != nil {
 		switch status {
@@ -468,7 +540,17 @@ func handleHTTPConnect(ctx context.Context, br *bufio.Reader, conn net.Conn, ses
 		return
 	}
 	initial := readBuffered(br)
+	sess, err := getSess(ctx, nil)
+	if err != nil {
+		_ = writeFull(conn, []byte("HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n"))
+		return
+	}
 	stream, err := sess.OpenStream(target, initial)
+	if errors.Is(err, mux.ErrSessionClosed) && ctx.Err() == nil {
+		if sess2, serr := getSess(ctx, sess); serr == nil && sess2 != nil {
+			stream, err = sess2.OpenStream(target, initial)
+		}
+	}
 	if err != nil {
 		_ = writeFull(conn, []byte("HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n"))
 		return
@@ -616,9 +698,12 @@ func parseTargetHostPort(addr string) (mux.Target, error) {
 	if err != nil || port < 1 || port > 65535 {
 		return mux.Target{}, fmt.Errorf("invalid CONNECT port %q", portStr)
 	}
-	if ip := net.ParseIP(host); ip != nil {
-		if ip4 := ip.To4(); ip4 != nil {
-			return mux.Target{AddrType: addrIPv4, Host: ip4.String(), Port: uint16(port)}, nil
+	if ip, err := netip.ParseAddr(host); err == nil && ip.Zone() == "" {
+		if ip.Is4In6() {
+			return mux.Target{}, fmt.Errorf("ipv4-mapped ipv6 target %q rejected", host)
+		}
+		if ip.Is4() {
+			return mux.Target{AddrType: addrIPv4, Host: ip.String(), Port: uint16(port)}, nil
 		}
 		return mux.Target{AddrType: addrIPv6, Host: ip.String(), Port: uint16(port)}, nil
 	}

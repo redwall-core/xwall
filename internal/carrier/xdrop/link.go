@@ -15,18 +15,21 @@ import (
 )
 
 const (
-	linkIDBytes       = 16
-	batchLenHdrBytes  = 4
-	knockHeaderBytes  = crypto.GatePayloadLen + linkIDBytes // 72 + 16 = 88
-	segmentHeadroom   = 128
-	maxCapBatchBytes  = 256 << 10 // 256 KiB cap for carrier.Capabilities.MaxBatchBytes
-	s2cCleanupLag     = 8
-	closeFlushTimeout = 2 * time.Second
-	recvQueueDepth    = 64
-	minPollFloor      = 10 * time.Millisecond
+	linkIDBytes        = 16
+	batchLenHdrBytes   = 4
+	knockHeaderBytes   = crypto.GatePayloadLen + linkIDBytes // 72 + 16 = 88
+	segmentHeadroom    = 128
+	maxCapBatchBytes   = 256 << 10 // 256 KiB cap for carrier.Capabilities.MaxBatchBytes
+	s2cCleanupLag      = 8
+	closeFlushTimeout  = 7 * time.Second
+	recvQueueDepth     = 64
+	minPollFloor       = 10 * time.Millisecond
+	maxLinkPutAttempts = 3
+	linkPutRetryBase   = 150 * time.Millisecond
 
 	maxConsecutivePermanentErrors = 3
 	minErrorBackoffCap            = 30 * time.Second
+	maxKnockRetries               = 20
 )
 
 func segmentKey(prefix, userTag, linkIDHex, dir string, seq uint64) string {
@@ -186,18 +189,24 @@ type Link struct {
 	onDelete func(key string)
 	onClose  func(linkIDHex string)
 
-	ctx    context.Context
-	cancel context.CancelFunc
-	wg     sync.WaitGroup
+	ctx      context.Context
+	cancel   context.CancelFunc
+	rxCtx    context.Context
+	rxCancel context.CancelFunc
+	wg       sync.WaitGroup
 
 	sendMu            sync.Mutex
 	pending           []byte
+	closingQueue      [][]byte
+	drainingClose     bool
+	abortedClose      bool
 	closing           bool
 	sendErr           error
 	txSeq             uint64
 	maxAttemptedTxSeq uint64
 	knockSent         bool
-	knockRetried      bool
+	knockRetries      int
+	knockNextRetry    time.Duration
 	knockSentAt       time.Time
 	knockBatch        []byte
 	s2cDeletedUpTo    uint64
@@ -235,6 +244,7 @@ type linkParams struct {
 
 func newLink(p linkParams) *Link {
 	ctx, cancel := context.WithCancel(context.Background())
+	rxCtx, rxCancel := context.WithCancel(ctx)
 	txDir, rxDir := "s2c", "c2s"
 	if p.isClient {
 		txDir, rxDir = "c2s", "s2c"
@@ -272,6 +282,8 @@ func newLink(p linkParams) *Link {
 		},
 		ctx:         ctx,
 		cancel:      cancel,
+		rxCtx:       rxCtx,
+		rxCancel:    rxCancel,
 		knockSent:   !p.isClient,
 		sendWakeCh:  make(chan struct{}, 1),
 		sendSpaceCh: make(chan struct{}, 1),
@@ -298,6 +310,33 @@ func (l *Link) Capabilities() carrier.Capabilities {
 	return l.caps
 }
 
+// BeginClose lifts in-memory segment backpressure so an active writer blocked
+// in SendBatch can immediately enqueue its in-flight batch and trailing
+// close_notify before Close flushes all queued segments.
+func (l *Link) BeginClose() {
+	l.sendMu.Lock()
+	if !l.closing && !l.closedFlag.Load() {
+		l.drainingClose = true
+	}
+	l.sendMu.Unlock()
+	l.signalSendSpace()
+	l.signalSendWake()
+}
+
+// AbortClose discards any unsent pending segments and immediately cancels
+// in-flight storage operations when the peer has already terminated the session.
+func (l *Link) AbortClose() {
+	l.sendMu.Lock()
+	l.abortedClose = true
+	l.pending = nil
+	l.closingQueue = nil
+	l.sendMu.Unlock()
+	l.rxCancel()
+	l.cancel()
+	l.signalSendSpace()
+	l.signalSendWake()
+}
+
 // SendBatch queues one complete message payload for coalesced segment upload.
 func (l *Link) SendBatch(ctx context.Context, payload []byte) error {
 	if len(payload) == 0 {
@@ -307,10 +346,11 @@ func (l *Link) SendBatch(ctx context.Context, payload []byte) error {
 		return fmt.Errorf("%w: %d > %d", carrier.ErrBatchTooLarge, len(payload), l.caps.MaxBatchBytes)
 	}
 	maxPayload := l.maxSegmentPayload()
+	effMaxSeg := effectiveMaxSegmentBytes(l.cfg)
 
 	for {
 		l.sendMu.Lock()
-		if l.closing || l.closedFlag.Load() {
+		if l.closing || l.abortedClose || l.closedFlag.Load() {
 			l.sendMu.Unlock()
 			return carrier.ErrLinkClosed
 		}
@@ -319,11 +359,33 @@ func (l *Link) SendBatch(ctx context.Context, payload []byte) error {
 			l.sendMu.Unlock()
 			return err
 		}
-		if len(l.pending) == 0 || len(l.pending)+batchLenHdrBytes+len(payload) <= maxPayload {
+		limit := maxPayload
+		if l.drainingClose && l.knockSent {
+			limit = effMaxSeg
+		}
+		if len(l.closingQueue) == 0 && (len(l.pending) == 0 || len(l.pending)+batchLenHdrBytes+len(payload) <= limit) {
 			var hdr [batchLenHdrBytes]byte
 			binary.BigEndian.PutUint32(hdr[:], uint32(len(payload))) // #nosec G115 -- bounded by MaxBatchBytes
 			l.pending = append(l.pending, hdr[:]...)
 			l.pending = append(l.pending, payload...)
+			l.sendMu.Unlock()
+			l.signalSendWake()
+			return nil
+		}
+		if l.drainingClose {
+			var hdr [batchLenHdrBytes]byte
+			binary.BigEndian.PutUint32(hdr[:], uint32(len(payload))) // #nosec G115 -- bounded by MaxBatchBytes
+			if nq := len(l.closingQueue); nq > 0 && len(l.closingQueue[nq-1])+batchLenHdrBytes+len(payload) <= limit {
+				last := l.closingQueue[nq-1]
+				last = append(last, hdr[:]...)
+				last = append(last, payload...)
+				l.closingQueue[nq-1] = last
+			} else {
+				seg := make([]byte, 0, batchLenHdrBytes+len(payload))
+				seg = append(seg, hdr[:]...)
+				seg = append(seg, payload...)
+				l.closingQueue = append(l.closingQueue, seg)
+			}
 			l.sendMu.Unlock()
 			l.signalSendWake()
 			return nil
@@ -363,12 +425,19 @@ func (l *Link) RecvBatch(ctx context.Context, dst []byte) (int, error) {
 func (l *Link) Close() error {
 	l.closeOnce.Do(func() {
 		l.closedFlag.Store(true)
+		// Stop background downlink polling immediately so closing PUTs do not
+		// compete with bulk GET downloads for bandwidth or connection slots.
+		l.rxCancel()
 		l.sendMu.Lock()
 		l.closing = true
+		aborted := l.abortedClose
 		l.sendMu.Unlock()
+		if aborted {
+			l.cancel()
+		}
 		l.signalSendWake()
 
-		// Give sendLoop up to closeFlushTimeout to upload the final batch.
+		// Give sendLoop up to closeFlushTimeout to upload the final batch(es).
 		timer := time.NewTimer(closeFlushTimeout)
 		select {
 		case <-l.flushDoneCh:
@@ -461,6 +530,12 @@ func (l *Link) getRecvErr() error {
 	if err != nil {
 		return err
 	}
+	l.sendMu.Lock()
+	serr := l.sendErr
+	l.sendMu.Unlock()
+	if serr != nil {
+		return serr
+	}
 	return carrier.ErrLinkClosed
 }
 
@@ -472,9 +547,10 @@ func (l *Link) sendLoop() {
 
 	for {
 		l.sendMu.Lock()
-		hasPending := len(l.pending) > 0
+		hasPending := len(l.pending) > 0 || len(l.closingQueue) > 0
 		closing := l.closing
-		immediate := !l.knockSent || l.txSeq == 0 || len(l.pending) >= maxPayload || closing
+		draining := l.drainingClose || closing
+		immediate := !l.knockSent || l.txSeq == 0 || len(l.pending) >= maxPayload || len(l.closingQueue) > 0 || draining
 		l.sendMu.Unlock()
 
 		if !hasPending {
@@ -501,7 +577,7 @@ func (l *Link) sendLoop() {
 					waitMore = false
 				case <-l.sendWakeCh:
 					l.sendMu.Lock()
-					if l.closing || len(l.pending) >= maxPayload {
+					if l.closing || l.drainingClose || len(l.pending) >= maxPayload || len(l.closingQueue) > 0 {
 						waitMore = false
 					}
 					l.sendMu.Unlock()
@@ -511,7 +587,19 @@ func (l *Link) sendLoop() {
 		}
 
 		l.sendMu.Lock()
-		if len(l.pending) == 0 {
+		var batch []byte
+		switch {
+		case len(l.pending) > 0:
+			batch = l.pending
+			l.pending = nil
+		case len(l.closingQueue) > 0:
+			batch = l.closingQueue[0]
+			l.closingQueue[0] = nil
+			l.closingQueue = l.closingQueue[1:]
+			if len(l.closingQueue) == 0 {
+				l.closingQueue = nil
+			}
+		default:
 			closing = l.closing
 			l.sendMu.Unlock()
 			if closing {
@@ -519,27 +607,16 @@ func (l *Link) sendLoop() {
 			}
 			continue
 		}
-		batch := l.pending
-		l.pending = nil
 		isKnock := l.isClient && !l.knockSent
 		seq := l.txSeq
 		if !isKnock && seq+1 > l.maxAttemptedTxSeq {
 			l.maxAttemptedTxSeq = seq + 1
 		}
-		closing = l.closing
+		bypassRate := l.closing || l.drainingClose
 		l.sendMu.Unlock()
 		l.signalSendSpace()
 
-		putCtx := l.ctx
-		var putCancel context.CancelFunc
-		if closing {
-			putCtx, putCancel = context.WithTimeout(l.ctx, closeFlushTimeout)
-		}
-
-		err := l.uploadSegment(putCtx, isKnock, seq, batch, closing)
-		if putCancel != nil {
-			putCancel()
-		}
+		err := l.uploadSegment(l.ctx, isKnock, seq, batch, bypassRate)
 		if err != nil {
 			l.setSendErr(err)
 			l.cancel()
@@ -551,10 +628,12 @@ func (l *Link) sendLoop() {
 		if isKnock {
 			l.knockSent = true
 			l.knockSentAt = l.cfg.Clock()
+			l.knockNextRetry = l.nextKnockRetryDelay()
 			if l.cfg.DiscoveryMode != DiscoveryList {
 				l.knockBatch = append([]byte(nil), batch...)
 			}
 		} else {
+			l.knockBatch = nil
 			l.txSeq++
 			cleanupLag := uint64(s2cCleanupLag)
 			if l.cfg.SegmentBytes > 0 {
@@ -579,29 +658,51 @@ func (l *Link) sendLoop() {
 }
 
 func (l *Link) uploadSegment(ctx context.Context, isKnock bool, seq uint64, batch []byte, bypassRateLimit bool) error {
-	if isKnock {
-		gatePath := gatePathForUser(l.cfg.Prefix, l.userTag)
-		tok, _, err := crypto.BuildHeaderGate(l.serverPub, l.psk, gatePath, l.cfg.Clock())
-		if err != nil {
-			return fmt.Errorf("xdrop build gate: %w", err)
-		}
-		rawGate, err := base64.RawURLEncoding.DecodeString(tok)
-		if err != nil || len(rawGate) != crypto.GatePayloadLen {
-			return fmt.Errorf("xdrop decode gate: %w", err)
-		}
-		body := make([]byte, knockHeaderBytes+len(batch))
-		copy(body[:crypto.GatePayloadLen], rawGate)
-		copy(body[crypto.GatePayloadLen:knockHeaderBytes], l.linkIDBytes[:])
-		copy(body[knockHeaderBytes:], batch)
-		return l.backend.Put(ctx, l.knockKey, body)
-	}
-	if !bypassRateLimit {
+	if !isKnock && !bypassRateLimit {
 		if err := l.txLimiter.wait(ctx, len(batch)); err != nil {
 			return err
 		}
 	}
-	key := segmentKey(l.cfg.Prefix, l.userTag, l.linkIDHex, l.txDir, seq)
-	return l.backend.Put(ctx, key, batch)
+	key := l.knockKey
+	if !isKnock {
+		key = segmentKey(l.cfg.Prefix, l.userTag, l.linkIDHex, l.txDir, seq)
+	}
+	var lastErr error
+	for attempt := 0; attempt < maxLinkPutAttempts; attempt++ {
+		putBody := batch
+		if isKnock {
+			gatePath := gatePathForUser(l.cfg.Prefix, l.userTag)
+			tok, _, err := crypto.BuildHeaderGate(l.serverPub, l.psk, gatePath, l.cfg.Clock())
+			if err != nil {
+				return fmt.Errorf("xdrop build gate: %w", err)
+			}
+			rawGate, err := base64.RawURLEncoding.DecodeString(tok)
+			if err != nil || len(rawGate) != crypto.GatePayloadLen {
+				return fmt.Errorf("xdrop decode gate: %w", err)
+			}
+			body := make([]byte, knockHeaderBytes+len(batch))
+			copy(body[:crypto.GatePayloadLen], rawGate)
+			copy(body[crypto.GatePayloadLen:knockHeaderBytes], l.linkIDBytes[:])
+			copy(body[knockHeaderBytes:], batch)
+			putBody = body
+		}
+		err := l.backend.Put(ctx, key, putBody)
+		if err == nil {
+			return nil
+		}
+		lastErr = err
+		if ctx.Err() != nil || isPermanentStorageErr(err) || attempt+1 >= maxLinkPutAttempts {
+			return lastErr
+		}
+		retryTimer := time.NewTimer(linkPutRetryBase * (1 << attempt))
+		select {
+		case <-ctx.Done():
+			retryTimer.Stop()
+			return ctx.Err()
+		case <-retryTimer.C:
+		}
+	}
+	return lastErr
 }
 
 func (l *Link) recvLoop(initialBatches [][]byte) {
@@ -611,7 +712,7 @@ func (l *Link) recvLoop(initialBatches [][]byte) {
 	for _, b := range initialBatches {
 		select {
 		case l.recvCh <- b:
-		case <-l.ctx.Done():
+		case <-l.rxCtx.Done():
 			return
 		}
 	}
@@ -658,10 +759,10 @@ func (l *Link) recvLoop(initialBatches [][]byte) {
 		prefetchWG.Add(1)
 		go func() {
 			defer prefetchWG.Done()
-			data, _, found, err := l.backend.Get(l.ctx, key, maxObjBytes)
+			data, _, found, err := l.backend.Get(l.rxCtx, key, maxObjBytes)
 			select {
 			case prefetchCh <- prefetchResult{seq: seq, key: key, data: data, found: found, err: err}:
-			case <-l.ctx.Done():
+			case <-l.rxCtx.Done():
 			}
 		}()
 	}
@@ -697,7 +798,7 @@ func (l *Link) recvLoop(initialBatches [][]byte) {
 	}
 
 	for {
-		if l.ctx.Err() != nil {
+		if l.rxCtx.Err() != nil {
 			return
 		}
 
@@ -720,7 +821,7 @@ func (l *Link) recvLoop(initialBatches [][]byte) {
 			launchGet(nextSeq)
 			for !ready {
 				select {
-				case <-l.ctx.Done():
+				case <-l.rxCtx.Done():
 					return
 				case r := <-prefetchCh:
 					delete(inFlight, r.seq)
@@ -747,7 +848,7 @@ func (l *Link) recvLoop(initialBatches [][]byte) {
 				go func() { _ = l.Close() }()
 				return
 			}
-			if l.ctx.Err() != nil {
+			if l.rxCtx.Err() != nil {
 				return
 			}
 			// Always check server SessionTTL before retrying storage errors so
@@ -803,31 +904,45 @@ func (l *Link) recvLoop(initialBatches [][]byte) {
 				return
 			}
 
-			// Multi-device get-mode resilience: if s2c/000000000000 has not arrived
-			// within max(SleepPoll+3s, 6s), re-upload the doorbell knock once in case
-			// a second device overwrote k/<userTag> in the same polling window.
+			// Multi-device get-mode resilience: while s2c/000000000000 has not
+			// arrived, re-upload the doorbell knock at independently jittered
+			// intervals up to maxKnockRetries times so concurrent devices sharing
+			// one PSK (k/<userTag>) converge reliably even after a 30s night sleep.
 			if l.isClient && nextSeq == 0 && l.cfg.DiscoveryMode != DiscoveryList {
-				retryAfter := max(l.cfg.SleepPoll+3*time.Second, 6*time.Second)
 				var retryBatch []byte
 				l.sendMu.Lock()
-				if l.knockSent && !l.knockRetried && len(l.knockBatch) > 0 {
+				if l.knockSent && l.knockRetries < maxKnockRetries && len(l.knockBatch) > 0 {
+					retryAfter := l.knockNextRetry
+					if retryAfter <= 0 {
+						retryAfter = l.nextKnockRetryDelay()
+						l.knockNextRetry = retryAfter
+					}
 					if now.Before(l.knockSentAt) {
 						l.knockSentAt = now
 					} else if now.Sub(l.knockSentAt) >= retryAfter {
-						l.knockRetried = true
+						l.knockRetries++
+						l.knockSentAt = now
+						l.knockNextRetry = l.nextKnockRetryDelay()
 						retryBatch = l.knockBatch
 					}
 				}
 				l.sendMu.Unlock()
 				if len(retryBatch) > 0 {
-					_ = l.uploadSegment(l.ctx, true, 0, retryBatch, true)
+					_ = l.uploadSegment(l.rxCtx, true, 0, retryBatch, true)
 				}
 			}
 
 			if !sleepClampedTTL(pollDelay, !hasHigher) {
 				return
 			}
-			pollDelay = nextWakeDelay(pollDelay, l.cfg.WakeMaxPoll)
+			wakeCap := l.cfg.WakeMaxPoll
+			if l.isClient && nextSeq == 0 {
+				hsCap := min(max(l.cfg.ActivePoll*3, l.cfg.SleepPoll/12), 600*time.Millisecond)
+				if hsCap < wakeCap {
+					wakeCap = hsCap
+				}
+			}
+			pollDelay = nextWakeDelay(pollDelay, wakeCap)
 			continue
 		}
 
@@ -865,7 +980,7 @@ func (l *Link) recvLoop(initialBatches [][]byte) {
 		for _, b := range batches {
 			select {
 			case l.recvCh <- b:
-			case <-l.ctx.Done():
+			case <-l.rxCtx.Done():
 				return
 			}
 		}
@@ -882,16 +997,30 @@ func (l *Link) sleepWithJitter(base time.Duration) bool {
 
 func (l *Link) sleepRaw(d time.Duration) bool {
 	if d <= 0 {
-		return l.ctx.Err() == nil
+		return l.rxCtx.Err() == nil
 	}
 	timer := time.NewTimer(d)
 	defer timer.Stop()
 	select {
-	case <-l.ctx.Done():
+	case <-l.rxCtx.Done():
 		return false
 	case <-timer.C:
 		return true
 	}
+}
+
+func (l *Link) nextKnockRetryDelay() time.Duration {
+	base := max(l.cfg.WakeMaxPoll*4/5, l.cfg.SleepPoll/5)
+	if base < 150*time.Millisecond {
+		base = 150 * time.Millisecond
+	}
+	if base > 2400*time.Millisecond {
+		base = 2400 * time.Millisecond
+	}
+	if l.cfg.PollJitterPct > 0 {
+		base += randomDurationUpTo(base / 2)
+	}
+	return base
 }
 
 func nextWakeDelay(cur, maxPoll time.Duration) time.Duration {

@@ -1587,7 +1587,8 @@ func (s *Stream) effectiveStallTimeoutLocked(sc *linkConn) time.Duration {
 		return s.sess.stallAckTimeout
 	}
 	async := (sc != nil && sc.caps.AsyncStorage) || (s.pinConn != nil && s.pinConn.caps.AsyncStorage)
-	return adaptiveStallTimeout(s.effectiveSRTTLocked(sc), async)
+	buffered := (sc != nil && sc.caps.BufferedDownlink) || (s.pinConn != nil && s.pinConn.caps.BufferedDownlink)
+	return adaptiveStallTimeout(s.effectiveSRTTLocked(sc), async, buffered)
 }
 
 func hasRealAckProgress(acked, prevAcked, txOffset uint64) bool {

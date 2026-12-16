@@ -7,9 +7,15 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/redwall-core/xwall/v2/internal/crypto"
 )
+
+// maxURIFragmentRunes is the maximum allowed length (in Unicode runes) of an
+// xwall:// URI #fragment node name.
+const maxURIFragmentRunes = 128
 
 // ErrInvalidURI indicates a malformed or incomplete xwall:// share URI.
 var ErrInvalidURI = errors.New("xwall config: invalid URI")
@@ -40,6 +46,9 @@ func ParseURI(raw string) (*ClientConfig, string, error) {
 	}
 	if u.Path != "" && u.Path != "/" {
 		return nil, "", fmt.Errorf("%w: unexpected path %q (pass HTTP path in ?path=)", ErrInvalidURI, u.Path)
+	}
+	if err := validateURIFragment(u.Fragment); err != nil {
+		return nil, "", fmt.Errorf("%w: %w", ErrInvalidURI, err)
 	}
 
 	q, qerr := url.ParseQuery(u.RawQuery)
@@ -202,4 +211,19 @@ func formatURIHostPort(addr string) string {
 	}
 	u := url.URL{Host: addr}
 	return strings.TrimPrefix(u.String(), "//")
+}
+
+func validateURIFragment(frag string) error {
+	if frag == "" {
+		return nil
+	}
+	if utf8.RuneCountInString(frag) > maxURIFragmentRunes {
+		return fmt.Errorf("fragment exceeds %d characters", maxURIFragmentRunes)
+	}
+	for _, r := range frag {
+		if unicode.IsControl(r) {
+			return fmt.Errorf("fragment contains control character U+%04X", r)
+		}
+	}
+	return nil
 }

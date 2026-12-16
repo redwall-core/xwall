@@ -116,6 +116,13 @@ func (e errLinkRejected) Error() string {
 	return fmt.Sprintf("xwall h2: unexpected status %d", e.status)
 }
 
+func (e errLinkRejected) Unwrap() error {
+	if e.status >= 400 && e.status < 500 && e.status != http.StatusRequestTimeout && e.status != http.StatusTooManyRequests {
+		return carrier.ErrAuthRejected
+	}
+	return nil
+}
+
 // ClientTransport implements carrier.Transport over real uTLS + HTTP/2.
 type ClientTransport struct {
 	cfg                ClientConfig
@@ -595,7 +602,7 @@ func (t *ClientTransport) dialH2(ctx context.Context, addr, sni string, hasPin b
 		expectedPin := pin
 		tlsCfg.VerifyConnection = func(cs utls.ConnectionState) error {
 			if len(cs.PeerCertificates) == 0 {
-				return errors.New("xwall h2: tls_cert_sha256 verification failed: no peer certificates")
+				return fmt.Errorf("%w: xwall h2: tls_cert_sha256 verification failed: no peer certificates", carrier.ErrPermanent)
 			}
 			leafSum := sha256.Sum256(cs.PeerCertificates[0].Raw)
 			spkiSum := sha256.Sum256(cs.PeerCertificates[0].RawSubjectPublicKeyInfo)
@@ -603,7 +610,7 @@ func (t *ClientTransport) dialH2(ctx context.Context, addr, sni string, hasPin b
 				subtle.ConstantTimeCompare(spkiSum[:], expectedPin[:]) == 1 {
 				return nil
 			}
-			return errors.New("xwall h2: tls_cert_sha256 pin mismatch")
+			return fmt.Errorf("%w: xwall h2: tls_cert_sha256 pin mismatch", carrier.ErrPermanent)
 		}
 	}
 	uconn := buildUTLSConn(rawConn, tlsCfg, helloID)
@@ -615,7 +622,7 @@ func (t *ClientTransport) dialH2(ctx context.Context, addr, sni string, hasPin b
 	state := uconn.ConnectionState()
 	if state.Version != utls.VersionTLS13 {
 		_ = uconn.Close()
-		return nil, nil, 0, "", fmt.Errorf("tls server negotiated version 0x%04x, want TLS 1.3", state.Version)
+		return nil, nil, 0, "", fmt.Errorf("%w: tls server negotiated version 0x%04x, want TLS 1.3", carrier.ErrPermanent, state.Version)
 	}
 	rtt := time.Since(hsStart)
 	if rtt <= 0 {
@@ -626,7 +633,7 @@ func (t *ClientTransport) dialH2(ctx context.Context, addr, sni string, hasPin b
 	}
 	if proto := uconn.ConnectionState().NegotiatedProtocol; proto != "h2" {
 		_ = uconn.Close()
-		return nil, nil, 0, "", fmt.Errorf("tls server negotiated %q, want h2", proto)
+		return nil, nil, 0, "", fmt.Errorf("%w: tls server negotiated %q, want h2", carrier.ErrPermanent, proto)
 	}
 
 	cc, cerr := t.h2Trans.NewClientConn(uconn) //nolint:staticcheck // x/net/http2 NewClientConn

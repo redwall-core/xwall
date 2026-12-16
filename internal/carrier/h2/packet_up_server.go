@@ -59,6 +59,7 @@ type packetUpServerLink struct {
 	wmu           sync.Mutex
 	handlerMu     sync.Mutex
 	handlerExited bool
+	writeActive   bool
 	writeEpoch    atomic.Uint64
 
 	rmu      sync.Mutex
@@ -91,9 +92,10 @@ func newPacketUpServerLink(srv *Server, id uint32, maxBatch int, uplinkID [crypt
 	return &packetUpServerLink{
 		id: id,
 		caps: carrier.Capabilities{
-			Direction:       carrier.DirectionBidirectional,
-			MaxBatchBytes:   maxBatch,
-			NativeKeepalive: false,
+			Direction:        carrier.DirectionBidirectional,
+			MaxBatchBytes:    maxBatch,
+			NativeKeepalive:  false,
+			BufferedDownlink: true,
 		},
 		srv:             srv,
 		uplinkID:        uplinkID,
@@ -272,6 +274,7 @@ func (l *packetUpServerLink) SendBatch(ctx context.Context, payload []byte) erro
 		l.handlerMu.Unlock()
 		return carrier.ErrLinkClosed
 	}
+	l.writeActive = true
 	epoch := l.writeEpoch.Add(1)
 	if hasDL {
 		_ = http.NewResponseController(l.w).SetWriteDeadline(dl)
@@ -289,6 +292,7 @@ func (l *packetUpServerLink) SendBatch(ctx context.Context, payload []byte) erro
 		stopCancel()
 	}
 	l.handlerMu.Lock()
+	l.writeActive = false
 	l.writeEpoch.Add(1)
 	if l.w != nil && !l.closed.Load() && !l.handlerExited {
 		_ = http.NewResponseController(l.w).SetWriteDeadline(time.Time{})
@@ -323,7 +327,7 @@ func (l *packetUpServerLink) Close() error {
 	l.closeOnce.Do(func() {
 		l.handlerMu.Lock()
 		l.closed.Store(true)
-		if !l.handlerExited && l.w != nil {
+		if l.writeActive && !l.handlerExited && l.w != nil {
 			_ = http.NewResponseController(l.w).SetWriteDeadline(time.Now())
 		}
 		l.handlerMu.Unlock()

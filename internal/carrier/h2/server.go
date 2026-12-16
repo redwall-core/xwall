@@ -558,14 +558,17 @@ func abortRequestBody(w http.ResponseWriter, r *http.Request) {
 func (s *Server) serveDecoyNoBodyDrain(w http.ResponseWriter, r *http.Request, allowDrain bool) {
 	forceClose := false
 	if r.Body != nil && r.Body != http.NoBody {
-		if allowDrain {
+		// Bodies larger than 64 KiB cannot be drained within the fast decoy
+		// budget; abort immediately so incomplete-body probes have zero
+		// timing oracle relative to static Nginx 404 responses.
+		if allowDrain && r.ContentLength <= (64<<10) {
 			select {
 			case s.decoyDrainSem <- struct{}{}:
-				// Drain up to 64 KiB under a short read deadline so normal unauthorized
-				// POST bodies reach EOF cleanly (preventing HTTP/2 RST_STREAM races in
-				// nginx grpc_pass) while incomplete-body probes still return 404 fast.
+				// Drain already-buffered small POST bodies under a 1 ms deadline
+				// so complete unauthorized POSTs preserve keep-alive and avoid
+				// HTTP/2 RST_STREAM races without adding a measurable timing oracle.
 				rc := http.NewResponseController(w)
-				if err := rc.SetReadDeadline(time.Now().Add(15 * time.Millisecond)); err == nil {
+				if err := rc.SetReadDeadline(time.Now().Add(time.Millisecond)); err == nil {
 					_, derr := io.CopyN(io.Discard, r.Body, (64<<10)+1)
 					drained := errors.Is(derr, io.EOF)
 					if drained {
@@ -1286,9 +1289,13 @@ loop:
 					lnk.readHandlerMu.Unlock()
 					break loop
 				}
+				lnk.readWriteActive = true
 				derr := rc.SetWriteDeadline(time.Now().Add(hbWriteTimeout))
 				lnk.readHandlerMu.Unlock()
 				if derr != nil {
+					lnk.readHandlerMu.Lock()
+					lnk.readWriteActive = false
+					lnk.readHandlerMu.Unlock()
 					_ = lnk.Close()
 					break loop
 				}
@@ -1297,6 +1304,7 @@ loop:
 					werr = rc.Flush()
 				}
 				lnk.readHandlerMu.Lock()
+				lnk.readWriteActive = false
 				if !lnk.closed.Load() {
 					_ = rc.SetWriteDeadline(time.Time{})
 				}
@@ -1314,6 +1322,8 @@ loop:
 		w.Header().Set("Content-Type", "application/octet-stream")
 		w.Header().Set("Cache-Control", "no-store")
 		w.WriteHeader(http.StatusOK)
+	} else if headersSent && r.Context().Err() == nil {
+		_ = rc.SetWriteDeadline(time.Now().Add(time.Second))
 	}
 }
 
@@ -1850,7 +1860,7 @@ func buildDecoyHandler(decoyRoot, decoyURL string, behindProxy, allowPrivateTarg
 		dir := http.Dir(decoyRoot)
 		fs := http.FileServer(dir)
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.Method == http.MethodPost || r.Method == http.MethodPut || r.Method == http.MethodDelete {
+			if r.Method != http.MethodGet && r.Method != http.MethodHead {
 				cleanPath := path.Clean("/" + r.URL.Path)
 				if f, oerr := dir.Open(cleanPath); oerr == nil {
 					_ = f.Close()
@@ -1934,9 +1944,11 @@ type serverLinkBase struct {
 	rmu               sync.Mutex
 	handlerMu         sync.Mutex
 	handlerExited     bool
+	writeActive       bool
 	readHandlerMu     sync.Mutex
 	readHandlerExited bool
 	readActive        bool
+	readWriteActive   bool
 	writeEpoch        atomic.Uint64
 	readEpoch         atomic.Uint64
 	closed            atomic.Bool
@@ -2008,6 +2020,7 @@ func (l *serverLinkBase) SendBatch(ctx context.Context, payload []byte) error {
 		l.handlerMu.Unlock()
 		return carrier.ErrLinkClosed
 	}
+	l.writeActive = true
 	epoch := l.writeEpoch.Add(1)
 	if hasDL && l.w != nil {
 		_ = http.NewResponseController(l.w).SetWriteDeadline(dl)
@@ -2025,6 +2038,7 @@ func (l *serverLinkBase) SendBatch(ctx context.Context, payload []byte) error {
 		stopCancel()
 	}
 	l.handlerMu.Lock()
+	l.writeActive = false
 	l.writeEpoch.Add(1)
 	if l.w != nil && !l.closed.Load() && !l.handlerExited {
 		_ = http.NewResponseController(l.w).SetWriteDeadline(time.Time{})
@@ -2119,7 +2133,7 @@ func (l *serverLinkBase) Close() error {
 	l.closeOnce.Do(func() {
 		l.handlerMu.Lock()
 		l.closed.Store(true)
-		if !l.handlerExited && l.w != nil {
+		if l.writeActive && !l.handlerExited && l.w != nil {
 			_ = http.NewResponseController(l.w).SetWriteDeadline(time.Now())
 		}
 		l.handlerMu.Unlock()
@@ -2129,7 +2143,9 @@ func (l *serverLinkBase) Close() error {
 			if l.readActive {
 				_ = rc.SetReadDeadline(time.Now())
 			}
-			_ = rc.SetWriteDeadline(time.Now())
+			if l.readW != l.w || l.readWriteActive {
+				_ = rc.SetWriteDeadline(time.Now())
+			}
 		}
 		l.readHandlerMu.Unlock()
 		close(l.doneCh)

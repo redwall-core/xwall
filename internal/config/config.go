@@ -489,8 +489,9 @@ type ClientConfig struct {
 	// or SPKI SHA-256 digest (64 hex characters); omitted inherits TLSCertSHA256.
 	DownlinkTLSCertSHA256 string `json:"downlink_tls_cert_sha256,omitempty"`
 	// IdlePoolTimeout sets how long the client waits without active streams or
-	// data transfer before scaling the pool down to idle standby (Go duration
-	// string, e.g. "120s"; omitted uses 120s, "0s" disables).
+	// data transfer before scaling the pool down to 0-link idle standby (Go
+	// duration string; omitted uses "120s" for h2 or xdrop.sleep_after_sec
+	// ("30s"/"45s"/"60s") for xdrop to enter zero-request Sleep standby; "0s" disables).
 	IdlePoolTimeout string `json:"idle_pool_timeout,omitempty"`
 
 	// IdlePoolTimeoutDuration holds the parsed IdlePoolTimeout duration.
