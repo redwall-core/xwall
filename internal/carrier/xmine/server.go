@@ -101,9 +101,9 @@ type Server struct {
 	slpCache  atomic.Pointer[cachedSLPFrame]
 
 	// Internal timeouts (overridable in package tests for deterministic timing).
-	preAuthTimeout        time.Duration
-	fallbackStatusTimeout time.Duration
-	fallbackPlayTimeout   time.Duration
+	preAuthTimeout        atomic.Int64
+	fallbackStatusTimeout atomic.Int64
+	fallbackPlayTimeout   atomic.Int64
 
 	lnMu   sync.Mutex
 	ln     net.Listener
@@ -188,21 +188,33 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	_, _ = rand.Read(seedBuf[:])
 
 	s := &Server{
-		cfg:                   cfg,
-		rsaKey:                rsaKey,
-		pubKeyDER:             pubDER,
-		favicon:               faviconDataURI,
-		slpSeed:               binary.BigEndian.Uint64(seedBuf[:]),
-		preAuthTimeout:        preAuthConnTimeout,
-		fallbackStatusTimeout: fallbackStatusIdleTimeout,
-		fallbackPlayTimeout:   fallbackPlayIdleTimeout,
-		rateBuckets:           make(map[string]*preGateBucket, 64),
-		rateLRU:               list.New(),
-		replayEntries:         make(map[[16]byte]*gateReplayEntry, 64),
-		replayLRU:             list.New(),
+		cfg:           cfg,
+		rsaKey:        rsaKey,
+		pubKeyDER:     pubDER,
+		favicon:       faviconDataURI,
+		slpSeed:       binary.BigEndian.Uint64(seedBuf[:]),
+		rateBuckets:   make(map[string]*preGateBucket, 64),
+		rateLRU:       list.New(),
+		replayEntries: make(map[[16]byte]*gateReplayEntry, 64),
+		replayLRU:     list.New(),
 	}
+	s.preAuthTimeout.Store(int64(preAuthConnTimeout))
+	s.fallbackStatusTimeout.Store(int64(fallbackStatusIdleTimeout))
+	s.fallbackPlayTimeout.Store(int64(fallbackPlayIdleTimeout))
 	s.nextLinkID.Store(1)
 	return s, nil
+}
+
+func (s *Server) getPreAuthTimeout() time.Duration {
+	return time.Duration(s.preAuthTimeout.Load())
+}
+
+func (s *Server) getFallbackStatusTimeout() time.Duration {
+	return time.Duration(s.fallbackStatusTimeout.Load())
+}
+
+func (s *Server) getFallbackPlayTimeout() time.Duration {
+	return time.Duration(s.fallbackPlayTimeout.Load())
 }
 
 // Start binds cfg.Listen and serves incoming connections until ctx is cancelled
@@ -292,7 +304,7 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 		}
 	}()
 
-	_ = conn.SetDeadline(time.Now().Add(s.preAuthTimeout))
+	_ = conn.SetDeadline(time.Now().Add(s.getPreAuthTimeout()))
 	br := bufio.NewReaderSize(conn, 4096)
 
 	clientIP := remoteIPKey(conn.RemoteAddr())
@@ -397,7 +409,7 @@ func (s *Server) handleLegacyPing(ctx context.Context, conn net.Conn, br *bufio.
 	b2, err := br.ReadByte()
 	if err != nil {
 		// Bare 0xFE -> short pre-1.6 response.
-		_ = conn.SetDeadline(time.Now().Add(s.preAuthTimeout))
+		_ = conn.SetDeadline(time.Now().Add(s.getPreAuthTimeout()))
 		resp := encodeLegacyPingShortResponse(s.cfg.MOTD, online, maxP)
 		_ = writeFull(conn, resp)
 		return
@@ -409,7 +421,7 @@ func (s *Server) handleLegacyPing(ctx context.Context, conn net.Conn, br *bufio.
 	b3, err := br.ReadByte()
 	if err != nil {
 		// Exact 0xFE 0x01 -> full 1.6 response.
-		_ = conn.SetDeadline(time.Now().Add(s.preAuthTimeout))
+		_ = conn.SetDeadline(time.Now().Add(s.getPreAuthTimeout()))
 		resp := encodeLegacyPingResponse(s.cfg.VersionName, s.cfg.MOTD, online, maxP)
 		_ = writeFull(conn, resp)
 		return
@@ -422,7 +434,7 @@ func (s *Server) handleLegacyPing(ctx context.Context, conn net.Conn, br *bufio.
 	// On invalid/truncated MC|PingHost payloads, match vanilla 1.21.11 by
 	// holding the connection open (draining boundedly) until pre-auth deadline
 	// rather than sending a prompt EOF.
-	_ = conn.SetReadDeadline(time.Now().Add(s.preAuthTimeout))
+	_ = conn.SetReadDeadline(time.Now().Add(s.getPreAuthTimeout()))
 	var chLenBuf [2]byte
 	if _, rerr := io.ReadFull(br, chLenBuf[:]); rerr != nil {
 		return
@@ -848,8 +860,9 @@ func (s *Server) relayToFallback(ctx context.Context, clientConn net.Conn, br *b
 	}
 	defer func() { _ = backend.Close() }()
 
+	statusTimeout := s.getFallbackStatusTimeout()
 	if len(preBytes) > 0 {
-		_ = backend.SetWriteDeadline(time.Now().Add(s.fallbackStatusTimeout))
+		_ = backend.SetWriteDeadline(time.Now().Add(statusTimeout))
 		if err := writeFull(backend, preBytes); err != nil {
 			return
 		}
@@ -859,7 +872,7 @@ func (s *Server) relayToFallback(ctx context.Context, clientConn net.Conn, br *b
 	if br != nil && br.Buffered() > 0 {
 		src = br
 	}
-	bridgeConns(ctx, clientConn, src, clientConn, backend, s.fallbackStatusTimeout, s.fallbackStatusTimeout)
+	bridgeConns(ctx, clientConn, src, clientConn, backend, statusTimeout, statusTimeout)
 }
 
 func (s *Server) relayEncryptedToFallback(ctx context.Context, clientConn net.Conn, br *bufio.Reader, enc, dec cipher.Stream, preBytes []byte) {
@@ -870,8 +883,10 @@ func (s *Server) relayEncryptedToFallback(ctx context.Context, clientConn net.Co
 	}
 	defer func() { _ = backend.Close() }()
 
+	statusTimeout := s.getFallbackStatusTimeout()
+	playTimeout := s.getFallbackPlayTimeout()
 	if len(preBytes) > 0 {
-		_ = backend.SetWriteDeadline(time.Now().Add(s.fallbackStatusTimeout))
+		_ = backend.SetWriteDeadline(time.Now().Add(statusTimeout))
 		if err := writeFull(backend, preBytes); err != nil {
 			return
 		}
@@ -883,7 +898,7 @@ func (s *Server) relayEncryptedToFallback(ctx context.Context, clientConn net.Co
 	}
 	clientDecReader := cipher.StreamReader{S: dec, R: rawSrc}
 	clientEncWriter := cipher.StreamWriter{S: enc, W: clientConn}
-	bridgeConns(ctx, clientConn, clientDecReader, clientEncWriter, backend, s.fallbackStatusTimeout, s.fallbackPlayTimeout)
+	bridgeConns(ctx, clientConn, clientDecReader, clientEncWriter, backend, statusTimeout, playTimeout)
 }
 
 func isNetTimeout(err error) bool {

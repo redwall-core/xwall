@@ -645,7 +645,7 @@ func TestVanillaProtocolFidelity(t *testing.T) {
 
 func TestVanillaErrorPacketsLegacyHoldAndFailFast(t *testing.T) {
 	srv, addr, pub, _, _ := newTestServerEnv(t, nil)
-	srv.preAuthTimeout = 300 * time.Millisecond
+	srv.preAuthTimeout.Store(int64(300 * time.Millisecond))
 
 	u := deriveClientUUIDv4(make([]byte, 32), "TestUser")
 	buildHandshake := func() []byte {
@@ -891,8 +891,8 @@ func TestFallbackAFKKeepAliveAndHungBackend(t *testing.T) {
 			cfg.ProtocolVersion = 774
 			cfg.FallbackAddr = backendLn.Addr().String()
 		})
-		srv.fallbackStatusTimeout = 180 * time.Millisecond
-		srv.fallbackPlayTimeout = 800 * time.Millisecond
+		srv.fallbackStatusTimeout.Store(int64(180 * time.Millisecond))
+		srv.fallbackPlayTimeout.Store(int64(800 * time.Millisecond))
 
 		c, br, encS, decS := dialVanillaLogin(t, addr)
 		defer func() { _ = c.Close() }()
@@ -946,8 +946,8 @@ func TestFallbackAFKKeepAliveAndHungBackend(t *testing.T) {
 			cfg.ProtocolVersion = 774
 			cfg.FallbackAddr = backendLn.Addr().String()
 		})
-		srv.fallbackStatusTimeout = 200 * time.Millisecond
-		srv.fallbackPlayTimeout = 3 * time.Second
+		srv.fallbackStatusTimeout.Store(int64(200 * time.Millisecond))
+		srv.fallbackPlayTimeout.Store(int64(3 * time.Second))
 
 		c, br, _, _ := dialVanillaLogin(t, addr)
 		defer func() { _ = c.Close() }()
