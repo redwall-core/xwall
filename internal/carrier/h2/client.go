@@ -1,6 +1,7 @@
 package h2
 
 import (
+	"bufio"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -73,8 +74,7 @@ type pooledH2Conn struct {
 	addr       string
 	poolKey    string
 	profile    string
-	cc         *http2.ClientConn //nolint:staticcheck // x/net/http2 needed for uTLS NewClientConn and Ping
-	ccMu       sync.Mutex        // serializes CanTakeNewRequest vs SetDoNotReuse (x/net/http2 transport_wrap.go reads doNotReuse unlocked)
+	cc         *chromeH2Conn
 	dead       atomic.Bool
 	raw        net.Conn
 	initialRTT time.Duration
@@ -89,10 +89,7 @@ func (p *pooledH2Conn) canTakeNewRequest() bool {
 	if p == nil || p.dead.Load() || p.cc == nil {
 		return false
 	}
-	p.ccMu.Lock()
-	ok := !p.dead.Load() && p.cc.CanTakeNewRequest()
-	p.ccMu.Unlock()
-	return ok
+	return p.cc.CanTakeNewRequest()
 }
 
 func (p *pooledH2Conn) markDoNotReuse() {
@@ -103,9 +100,7 @@ func (p *pooledH2Conn) markDoNotReuse() {
 	if p.cc == nil {
 		return
 	}
-	p.ccMu.Lock()
 	p.cc.SetDoNotReuse()
-	p.ccMu.Unlock()
 }
 
 type errLinkRejected struct {
@@ -128,7 +123,6 @@ type ClientTransport struct {
 	cfg                ClientConfig
 	serverPub          [crypto.KeyLen]byte
 	psk                [crypto.PSKLen]byte
-	h2Trans            *http2.Transport //nolint:staticcheck // x/net/http2 needed for uTLS NewClientConn
 	localIP            net.IP
 	effectiveHelloID   utls.ClientHelloID
 	effectiveProfile   string
@@ -163,7 +157,11 @@ func NewClientTransport(cfg ClientConfig) (*ClientTransport, error) {
 		cfg.DialTimeout = defaultDialTimeout
 	}
 	if cfg.MaxBatchBytes <= 0 {
-		cfg.MaxBatchBytes = crypto.DefaultMaxBatchBytes
+		if cfg.SplitMode || cfg.PacketUpMode {
+			cfg.MaxBatchBytes = defaultH2SplitMaxBatch
+		} else {
+			cfg.MaxBatchBytes = defaultH2StreamMaxBatch
+		}
 	}
 	if cfg.MaxBatchBytes > maxCarrierMessageBytes {
 		return nil, fmt.Errorf("xwall h2: MaxBatchBytes %d exceeds maximum framed message size %d", cfg.MaxBatchBytes, maxCarrierMessageBytes)
@@ -232,16 +230,11 @@ func NewClientTransport(cfg ClientConfig) (*ClientTransport, error) {
 		downlinkCertPin:    downlinkCertPin,
 		tlsCaches:          make(map[string]utls.ClientSessionCache),
 		pool:               make(map[string][]*pooledH2Conn),
-		h2Trans: &http2.Transport{ //nolint:staticcheck // x/net/http2 needed for uTLS NewClientConn and Ping
-			AllowHTTP:                  cfg.PlainHTTP2,         //nolint:staticcheck // x/net/http2 Transport option
-			PingTimeout:                5 * time.Second,        //nolint:staticcheck // x/net/http2 Transport option
-			MaxReadFrameSize:           maxCarrierMessageBytes, //nolint:staticcheck // match server MaxReadFrameSize
-			StrictMaxConcurrentStreams: true,                   //nolint:staticcheck // respect server MAX_CONCURRENT_STREAMS
-			DisableCompression:         true,                   //nolint:staticcheck // prevent Accept-Encoding: gzip on split GET
-		},
 	}
 	copy(tr.serverPub[:], cfg.ServerPubKey)
 	copy(tr.psk[:], cfg.PSK)
+	tr.cfg.ServerPubKey = nil
+	tr.cfg.PSK = nil
 	return tr, nil
 }
 
@@ -548,7 +541,7 @@ func (t *ClientTransport) getTLSCache(addr, sni, profile string) utls.ClientSess
 	return c
 }
 
-func (t *ClientTransport) dialH2(ctx context.Context, addr, sni string, hasPin bool, pin [sha256.Size]byte) (*http2.ClientConn, net.Conn, time.Duration, string, error) { //nolint:staticcheck // x/net/http2 ClientConn
+func (t *ClientTransport) dialH2(ctx context.Context, addr, sni string, hasPin bool, pin [sha256.Size]byte) (*chromeH2Conn, net.Conn, time.Duration, string, error) {
 	dialCtx, cancel := context.WithTimeout(ctx, t.cfg.DialTimeout)
 	defer cancel()
 
@@ -580,7 +573,7 @@ func (t *ClientTransport) dialH2(ctx context.Context, addr, sni string, hasPin b
 		if rtt <= 0 {
 			rtt = time.Microsecond
 		}
-		cc, cerr := t.h2Trans.NewClientConn(rawConn) //nolint:staticcheck // x/net/http2 NewClientConn
+		cc, cerr := newChromeH2Conn(rawConn)
 		if cerr != nil {
 			_ = rawConn.Close()
 			return nil, nil, 0, "", fmt.Errorf("new h2c conn: %w", cerr)
@@ -636,7 +629,7 @@ func (t *ClientTransport) dialH2(ctx context.Context, addr, sni string, hasPin b
 		return nil, nil, 0, "", fmt.Errorf("%w: tls server negotiated %q, want h2", carrier.ErrPermanent, proto)
 	}
 
-	cc, cerr := t.h2Trans.NewClientConn(uconn) //nolint:staticcheck // x/net/http2 NewClientConn
+	cc, cerr := newChromeH2Conn(uconn)
 	if cerr != nil {
 		_ = uconn.Close()
 		return nil, nil, 0, "", fmt.Errorf("new h2 conn: %w", cerr)
@@ -854,6 +847,9 @@ func (p *h2Pipe) Read(dst []byte) (int, error) {
 	if toRead > len(dst) {
 		toRead = len(dst)
 	}
+	if toRead > h2MaxWriteChunkBytes {
+		toRead = h2MaxWriteChunkBytes
+	}
 	first := h2PipeCap - p.r
 	if first > toRead {
 		first = toRead
@@ -917,10 +913,11 @@ type clientStreamLink struct {
 	linkCtx    context.Context
 	linkCancel context.CancelFunc
 
-	startOnce sync.Once
-	respCh    chan respOrErr
-	respBody  io.ReadCloser
-	respErr   error
+	startOnce  sync.Once
+	respCh     chan respOrErr
+	respBody   io.ReadCloser
+	respReader *bufio.Reader
+	respErr    error
 
 	wmu       sync.Mutex
 	rmu       sync.Mutex
@@ -1026,6 +1023,7 @@ func (l *clientStreamLink) ensureStarted() {
 				return
 			}
 			l.respBody = resp.Body
+			l.respReader = bufio.NewReaderSize(resp.Body, h2ReadBufSize)
 			l.bodyMu.Unlock()
 			l.respCh <- respOrErr{resp: resp}
 		}()
@@ -1072,7 +1070,10 @@ func (l *clientStreamLink) RecvBatch(ctx context.Context, dst []byte) (int, erro
 		return 0, carrier.ErrLinkClosed
 	}
 	l.bodyMu.Lock()
-	rb := l.respBody
+	if l.respReader == nil && l.respBody != nil {
+		l.respReader = bufio.NewReaderSize(l.respBody, h2ReadBufSize)
+	}
+	rb := l.respReader
 	stickyErr := l.respErr
 	l.bodyMu.Unlock()
 	if rb == nil && stickyErr != nil {
@@ -1093,7 +1094,12 @@ func (l *clientStreamLink) RecvBatch(ctx context.Context, dst []byte) (int, erro
 				l.bodyMu.Unlock()
 				return 0, stickyErr
 			}
-			rb = res.resp.Body
+			l.bodyMu.Lock()
+			rb = l.respReader
+			l.bodyMu.Unlock()
+			if rb == nil {
+				return 0, carrier.ErrLinkClosed
+			}
 		case <-ctx.Done():
 			_ = l.Close()
 			return 0, ctx.Err()
@@ -1181,6 +1187,7 @@ type clientSplitLink struct {
 
 	getRespCh  chan respOrErr
 	getBody    io.ReadCloser
+	getReader  *bufio.Reader
 	getRespErr error
 
 	wmu       sync.Mutex
@@ -1328,6 +1335,7 @@ func (l *clientSplitLink) ensureGETStarted() {
 				return
 			}
 			l.getBody = resp.Body
+			l.getReader = bufio.NewReaderSize(resp.Body, h2ReadBufSize)
 			l.bodyMu.Unlock()
 			l.getRespCh <- respOrErr{resp: resp}
 		}()
@@ -1433,7 +1441,10 @@ func (l *clientSplitLink) RecvBatch(ctx context.Context, dst []byte) (int, error
 	}
 	l.ensureGETStarted()
 	l.bodyMu.Lock()
-	gb := l.getBody
+	if l.getReader == nil && l.getBody != nil {
+		l.getReader = bufio.NewReaderSize(l.getBody, h2ReadBufSize)
+	}
+	gb := l.getReader
 	stickyErr := l.getRespErr
 	l.bodyMu.Unlock()
 	if gb == nil && stickyErr != nil {
@@ -1454,7 +1465,12 @@ func (l *clientSplitLink) RecvBatch(ctx context.Context, dst []byte) (int, error
 				l.bodyMu.Unlock()
 				return 0, stickyErr
 			}
-			gb = res.resp.Body
+			l.bodyMu.Lock()
+			gb = l.getReader
+			l.bodyMu.Unlock()
+			if gb == nil {
+				return 0, carrier.ErrLinkClosed
+			}
 		case <-ctx.Done():
 			_ = l.Close()
 			return 0, ctx.Err()
@@ -1534,11 +1550,10 @@ func shouldMarkConnBroken(err error, p *pooledH2Conn) bool {
 	if p == nil || p.dead.Load() || p.cc == nil {
 		return true
 	}
-	st := p.cc.State()
-	if st.Closed || st.Closing {
+	if p.cc.IsClosedOrClosing() {
 		return true
 	}
-	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrInvalidFrame) || errors.Is(err, ErrMessageTooLarge) ||
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, errH2MaxStreams) || errors.Is(err, ErrInvalidFrame) || errors.Is(err, ErrMessageTooLarge) ||
 		errors.Is(err, io.ErrClosedPipe) || errors.Is(err, io.ErrShortBuffer) || errors.Is(err, io.ErrUnexpectedEOF) ||
 		errors.Is(err, carrier.ErrShortBuffer) {
 		return false

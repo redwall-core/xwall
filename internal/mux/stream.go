@@ -46,6 +46,10 @@ const (
 	rxChunkSize = 32768
 	// realtimeDataLen separates Lane 1 realtime TCP (< 512 B) from Lane 2 bulk.
 	realtimeDataLen = 512
+	// rxBulkStreamThreshold escalates any server-side receive stream to bulk
+	// upload pacing once its cumulative received payload exceeds 4 KiB,
+	// preventing small-frame (< 512 B) bypass of ServerConfig.MaxUploadMbps.
+	rxBulkStreamThreshold = 4096
 	// perStreamShapeBytes applies fragmenting and padding to the first 8 KiB
 	// of every logical stream to prevent TLS-in-TLS fingerprinting.
 	perStreamShapeBytes = 8192
@@ -211,6 +215,7 @@ type Stream struct {
 	rxFIFOHead         int
 	rxFIFOSize         int
 	firstRXReserved    bool
+	rxBulk             bool
 	lastAckSent        uint64
 	pendingAckOffset   uint64
 	ackQueued          atomic.Bool
@@ -727,6 +732,9 @@ func (s *Stream) ackThreshold() uint64 {
 	fifoCap := rxFIFOCap
 	if s.sess != nil {
 		fifoCap = s.sess.effectiveFIFOCap()
+		if !s.sess.isClient && s.sess.uploadPacer != nil && s.rxBulk && fifoCap > uploadPacerBurstBytes {
+			fifoCap = uploadPacerBurstBytes
+		}
 	}
 	capLimit := uint64(fifoCap) / 4 // #nosec G115 -- fifoCap >= 16384
 	if capLimit < 4096 {
@@ -1097,6 +1105,27 @@ func (s *Stream) Read(p []byte) (int, error) {
 					}
 				}
 			}
+			paceUpload := s.sess != nil && !s.sess.isClient && s.sess.uploadPacer != nil
+			if paceUpload && !s.rxBulk && s.sess.uploadPacer.tryInteractive(n) {
+				paceUpload = false
+			}
+			dl := s.readDeadline
+			if !paceUpload {
+				s.pumpRXLocked()
+				rx, resumeTruncated := s.truncResumeLocked(time.Now())
+				terminated := s.isTerminatedLocked()
+				s.mu.Unlock()
+				if resumeTruncated {
+					s.enqueueResume(rx)
+				}
+				if terminated {
+					s.sess.reapStream(s)
+				}
+				return n, nil
+			}
+			s.mu.Unlock()
+			s.sess.uploadPacer.wait(s.sess.done, dl, n)
+			s.mu.Lock()
 			s.pumpRXLocked()
 			rx, resumeTruncated := s.truncResumeLocked(time.Now())
 			terminated := s.isTerminatedLocked()
@@ -1198,6 +1227,9 @@ func (s *Stream) truncResumeLocked(now time.Time) (uint64, bool) {
 	fifoCap := rxFIFOCap
 	if s.sess != nil {
 		fifoCap = s.sess.effectiveFIFOCap()
+		if !s.sess.isClient && s.sess.uploadPacer != nil && s.rxBulk && fifoCap > uploadPacerBurstBytes {
+			fifoCap = uploadPacerBurstBytes
+		}
 	}
 	if s.rxRingBytes != 0 || s.rxFIFOSize > fifoCap/2 || s.peerEOF {
 		return 0, false
@@ -1857,6 +1889,9 @@ func (s *Stream) onData(offset uint64, data []byte) {
 		s.mu.Unlock()
 		return
 	}
+	if len(data) >= realtimeDataLen || offset+uint64(len(data)) > rxBulkStreamThreshold {
+		s.rxBulk = true
+	}
 	s.awaitingReplySince = 0
 	if s.sess != nil && s.sess.isClient && !s.peerEOF {
 		s.lastRXActivityNs = monoNowNs()
@@ -1992,6 +2027,9 @@ func (s *Stream) pumpRXLocked() int {
 	fifoCap := rxFIFOCap
 	if s.sess != nil {
 		fifoCap = s.sess.effectiveFIFOCap()
+		if !s.sess.isClient && s.sess.uploadPacer != nil && s.rxBulk && fifoCap > uploadPacerBurstBytes {
+			fifoCap = uploadPacerBurstBytes
+		}
 	}
 	delivered := 0
 	for s.rxFIFOSize < fifoCap && s.rxBitTest(s.rxOffset) {

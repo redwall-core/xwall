@@ -28,6 +28,7 @@ import (
 	"github.com/redwall-core/xwall/v2/internal/carrier"
 	"github.com/redwall-core/xwall/v2/internal/carrier/h2"
 	"github.com/redwall-core/xwall/v2/internal/carrier/xdrop"
+	"github.com/redwall-core/xwall/v2/internal/carrier/xmine"
 	"github.com/redwall-core/xwall/v2/internal/crypto"
 	"github.com/redwall-core/xwall/v2/internal/mux"
 	"github.com/redwall-core/xwall/v2/internal/proxy"
@@ -926,6 +927,117 @@ func BenchmarkReportH2Transports(b *testing.B) {
 				b.ReportMetric(benchMs(benchPercentile(warm, 95)), "warm_ttfb_p95_ms")
 			}
 		})
+	}
+}
+
+// BenchmarkReportXMineTransport measures real loopback XMINE (Minecraft Java
+// Edition TCP masquerade) throughput (1-stream 8 MiB echo, AES-256-GCM,
+// pool_size=1, max_upload_mbps=0) and warm stream-open TTFB p50/p95.
+func BenchmarkReportXMineTransport(b *testing.B) {
+	priv, pub, err := crypto.GenerateServerKeypair()
+	if err != nil {
+		b.Fatal(err)
+	}
+	psk, err := crypto.GeneratePSK()
+	if err != nil {
+		b.Fatal(err)
+	}
+	srvCtx, err := crypto.NewServerContextWithUsers(priv, []crypto.UserCredential{{
+		Name:   "bench",
+		PSK:    psk,
+		UserID: crypto.DeriveUserID(psk[:]),
+	}})
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer srvCtx.ClearKeys()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var lc net.ListenConfig
+	ln, err := lc.Listen(ctx, "tcp", "127.0.0.1:0")
+	if err != nil {
+		b.Fatal(err)
+	}
+	reg := mux.NewServerRegistry(ctx, mux.ServerConfig{
+		Accept: func(st *mux.Stream) {
+			defer func() { _ = st.Close() }()
+			_, _ = io.Copy(st, st)
+		},
+		ScanInterval:  20 * time.Millisecond,
+		MaxUploadMbps: 0,
+	})
+	srv, err := xmine.NewServer(xmine.ServerConfig{
+		SrvCtx: srvCtx,
+		OnLink: func(link carrier.Link, peer *crypto.PeerInfo, sealer *crypto.Sealer, opener *crypto.Opener) error {
+			return reg.AttachLink(link, sealer, opener, peer)
+		},
+	})
+	if err != nil {
+		_ = ln.Close()
+		b.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_ = srv.Serve(ctx, ln)
+	}()
+	defer func() {
+		cancel()
+		_ = srv.Close()
+		_ = ln.Close()
+		_ = reg.Close()
+		wg.Wait()
+	}()
+
+	tr, err := xmine.NewClientTransport(xmine.ClientConfig{
+		ServerAddr:    ln.Addr().String(),
+		ServerPubKey:  pub,
+		PSK:           psk[:],
+		MaxUploadMbps: 0,
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer func() { _ = tr.Close() }()
+
+	sid, err := crypto.GenerateSessionID()
+	if err != nil {
+		b.Fatal(err)
+	}
+	sess, err := mux.NewClientSession(ctx, mux.ClientConfig{
+		Dial:            proxy.NewLinkDialer(tr, pub, psk[:], sid, crypto.CarrierXMine, crypto.CipherAES256GCM),
+		SessionID:       sid,
+		PoolSize:        1,
+		PoolDialStagger: time.Millisecond,
+		ScanInterval:    15 * time.Millisecond,
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+	if err := sess.Start(); err != nil {
+		_ = sess.Close()
+		b.Fatal(err)
+	}
+	defer func() { _ = sess.Close() }()
+	compWaitPoolReady(b, sess, 1)
+
+	b.ResetTimer()
+	for iter := 0; iter < b.N; iter++ {
+		warm := make([]time.Duration, 0, 10)
+		for i := 0; i < 10; i++ {
+			d, terr := benchOpenEchoTTFB(sess)
+			if terr != nil {
+				b.Fatal(terr)
+			}
+			warm = append(warm, d)
+		}
+		n, elapsed := benchMeasureParallelEcho(b, sess, 1, 8<<20)
+		benchReportThroughputMetrics(b, "1stream", n, elapsed)
+		b.ReportMetric(benchMs(benchPercentile(warm, 50)), "warm_ttfb_p50_ms")
+		b.ReportMetric(benchMs(benchPercentile(warm, 95)), "warm_ttfb_p95_ms")
 	}
 }
 

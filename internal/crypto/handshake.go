@@ -78,11 +78,13 @@ const (
 	CarrierMemBlob CarrierMode = 0x03
 	// CarrierBlobAsync identifies asynchronous cloud object-storage carriers (XDrop S3 / Google Drive).
 	CarrierBlobAsync CarrierMode = 0x04
+	// CarrierXMine identifies the XMINE Minecraft Java Edition TCP masquerade carrier.
+	CarrierXMine CarrierMode = 0x05
 )
 
 // Valid reports whether m is a defined carrier mode.
 func (m CarrierMode) Valid() bool {
-	return m >= CarrierH2Stream && m <= CarrierBlobAsync
+	return m >= CarrierH2Stream && m <= CarrierXMine
 }
 
 // String returns the human-readable carrier mode name.
@@ -96,6 +98,8 @@ func (m CarrierMode) String() string {
 		return "memblob"
 	case CarrierBlobAsync:
 		return "blob-async"
+	case CarrierXMine:
+		return "xmine"
 	default:
 		return fmt.Sprintf("unknown(0x%02x)", uint8(m))
 	}
@@ -615,10 +619,12 @@ func (c *ClientState) BuildClientConfirm() ([]byte, error) {
 
 // UserCredential describes an authorized user in ServerContext.
 type UserCredential struct {
-	Name   string
-	PSK    [PSKLen]byte
-	UserID [UserIDLen]byte
-	Gen    uint64
+	Name         string
+	PSK          [PSKLen]byte
+	UserID       [UserIDLen]byte
+	Gen          uint64
+	xmineGateKey [32]byte
+	xmineUserID  [XMineUserIDLen]byte
 }
 
 // PeerInfo contains authenticated session and key material for a validated Link.
@@ -682,11 +688,13 @@ func (p *PendingServerHandshake) ClearKeys() {
 // ServerContext validates incoming v2 handshakes for one server static keypair
 // and a dynamically managed set of user credentials.
 type ServerContext struct {
-	priv   *ecdh.PrivateKey
-	Replay *ReplayCache
+	priv      *ecdh.PrivateKey
+	serverPub [KeyLen]byte
+	Replay    *ReplayCache
 
 	usersMu        sync.RWMutex
 	usersByID      map[[UserIDLen]byte][]UserCredential
+	usersByXMineID map[[XMineUserIDLen]byte][]UserCredential
 	usersByName    map[string]UserCredential
 	usersByPSK     map[[sha512.Size384]byte]string
 	nextCredGen    uint64
@@ -720,12 +728,14 @@ func NewServerContextWithUsers(privKey []byte, creds []UserCredential) (*ServerC
 		return nil, fmt.Errorf("xwall crypto: invalid server private key: %w", err)
 	}
 	ctx := &ServerContext{
-		priv:        priv,
-		Replay:      NewReplayCache(),
-		usersByID:   make(map[[UserIDLen]byte][]UserCredential, len(creds)),
-		usersByName: make(map[string]UserCredential, len(creds)),
-		usersByPSK:  make(map[[sha512.Size384]byte]string, len(creds)),
+		priv:           priv,
+		Replay:         NewReplayCache(),
+		usersByID:      make(map[[UserIDLen]byte][]UserCredential, len(creds)),
+		usersByXMineID: make(map[[XMineUserIDLen]byte][]UserCredential, len(creds)),
+		usersByName:    make(map[string]UserCredential, len(creds)),
+		usersByPSK:     make(map[[sha512.Size384]byte]string, len(creds)),
 	}
+	copy(ctx.serverPub[:], priv.PublicKey().Bytes())
 	for _, u := range creds {
 		if _, err := ctx.AddUser(u.Name, u.PSK); err != nil {
 			ctx.ClearKeys()
@@ -744,15 +754,25 @@ func (s *ServerContext) ClearKeys() {
 	for _, list := range s.usersByID {
 		for i := range list {
 			clear(list[i].PSK[:])
+			clear(list[i].xmineGateKey[:])
+		}
+	}
+	for _, list := range s.usersByXMineID {
+		for i := range list {
+			clear(list[i].PSK[:])
+			clear(list[i].xmineGateKey[:])
 		}
 	}
 	for k, c := range s.usersByName {
 		clear(c.PSK[:])
+		clear(c.xmineGateKey[:])
 		s.usersByName[k] = c
 	}
 	clear(s.usersByName)
 	clear(s.usersByPSK)
 	clear(s.usersByID)
+	clear(s.usersByXMineID)
+	clear(s.serverPub[:])
 	s.priv = nil
 	s.usersMu.Unlock()
 }
@@ -762,10 +782,16 @@ func (s *ServerContext) AddUser(name string, psk [PSKLen]byte) (UserCredential, 
 	if name == "" {
 		name = "default"
 	}
+	gateKey, gerr := DeriveXMineGateKey(psk[:])
+	if gerr != nil {
+		return UserCredential{}, gerr
+	}
 	cred := UserCredential{
-		Name:   name,
-		PSK:    psk,
-		UserID: DeriveUserID(psk[:]),
+		Name:         name,
+		PSK:          psk,
+		UserID:       DeriveUserID(psk[:]),
+		xmineGateKey: gateKey,
+		xmineUserID:  DeriveXMineUserID(psk[:]),
 	}
 	s.usersMu.Lock()
 	defer s.usersMu.Unlock()
@@ -785,6 +811,7 @@ func (s *ServerContext) AddUser(name string, psk [PSKLen]byte) (UserCredential, 
 	s.usersByName[name] = cred
 	s.usersByPSK[pskDigest] = name
 	s.usersByID[cred.UserID] = append(s.usersByID[cred.UserID], cred)
+	s.usersByXMineID[cred.xmineUserID] = append(s.usersByXMineID[cred.xmineUserID], cred)
 	return cred, nil
 }
 
@@ -802,6 +829,7 @@ func (s *ServerContext) DeleteUser(name string) bool {
 	delete(s.usersByPSK, pskDigest)
 	clear(pskDigest[:])
 	clear(cred.PSK[:])
+	clear(cred.xmineGateKey[:])
 	list := s.usersByID[cred.UserID]
 	filtered := list[:0]
 	for _, c := range list {
@@ -811,12 +839,30 @@ func (s *ServerContext) DeleteUser(name string) bool {
 	}
 	for i := len(filtered); i < len(list); i++ {
 		clear(list[i].PSK[:])
+		clear(list[i].xmineGateKey[:])
 		list[i] = UserCredential{}
 	}
 	if len(filtered) == 0 {
 		delete(s.usersByID, cred.UserID)
 	} else {
 		s.usersByID[cred.UserID] = filtered
+	}
+	xlist := s.usersByXMineID[cred.xmineUserID]
+	xfiltered := xlist[:0]
+	for _, c := range xlist {
+		if c.Name != name {
+			xfiltered = append(xfiltered, c)
+		}
+	}
+	for i := len(xfiltered); i < len(xlist); i++ {
+		clear(xlist[i].PSK[:])
+		clear(xlist[i].xmineGateKey[:])
+		xlist[i] = UserCredential{}
+	}
+	if len(xfiltered) == 0 {
+		delete(s.usersByXMineID, cred.xmineUserID)
+	} else {
+		s.usersByXMineID[cred.xmineUserID] = xfiltered
 	}
 	return true
 }
@@ -834,9 +880,11 @@ func (s *ServerContext) ReplaceUsers(creds []UserCredential) (added, removedOrRo
 	defer func() {
 		for i := range prepped {
 			clear(prepped[i].PSK[:])
+			clear(prepped[i].xmineGateKey[:])
 		}
 		for k, c := range newByName {
 			clear(c.PSK[:])
+			clear(c.xmineGateKey[:])
 			newByName[k] = c
 		}
 		clear(newByName)
@@ -858,6 +906,12 @@ func (s *ServerContext) ReplaceUsers(creds []UserCredential) (added, removedOrRo
 		seenPSKs[pskDigest] = struct{}{}
 		clear(pskDigest[:])
 		u.UserID = DeriveUserID(u.PSK[:])
+		u.xmineUserID = DeriveXMineUserID(u.PSK[:])
+		gateKey, gerr := DeriveXMineGateKey(u.PSK[:])
+		if gerr != nil {
+			return nil, nil, gerr
+		}
+		u.xmineGateKey = gateKey
 		prepped[i] = u
 		newByName[u.Name] = u
 	}
@@ -873,6 +927,7 @@ func (s *ServerContext) ReplaceUsers(creds []UserCredential) (added, removedOrRo
 	}
 
 	byID := make(map[[UserIDLen]byte][]UserCredential, len(prepped))
+	byXMineID := make(map[[XMineUserIDLen]byte][]UserCredential, len(prepped))
 	byName := make(map[string]UserCredential, len(prepped))
 	byPSK := make(map[[sha512.Size384]byte]string, len(prepped))
 	for _, u := range prepped {
@@ -890,20 +945,30 @@ func (s *ServerContext) ReplaceUsers(creds []UserCredential) (added, removedOrRo
 		byPSK[pskDigest] = u.Name
 		clear(pskDigest[:])
 		byID[u.UserID] = append(byID[u.UserID], u)
+		byXMineID[u.xmineUserID] = append(byXMineID[u.xmineUserID], u)
 	}
 
 	for _, list := range s.usersByID {
 		for i := range list {
 			clear(list[i].PSK[:])
+			clear(list[i].xmineGateKey[:])
+		}
+	}
+	for _, list := range s.usersByXMineID {
+		for i := range list {
+			clear(list[i].PSK[:])
+			clear(list[i].xmineGateKey[:])
 		}
 	}
 	for k, oldCred := range s.usersByName {
 		clear(oldCred.PSK[:])
+		clear(oldCred.xmineGateKey[:])
 		s.usersByName[k] = oldCred
 	}
 	s.usersByName = byName
 	s.usersByPSK = byPSK
 	s.usersByID = byID
+	s.usersByXMineID = byXMineID
 	sort.Strings(added)
 	sort.Strings(removedOrRotated)
 	return added, removedOrRotated, nil

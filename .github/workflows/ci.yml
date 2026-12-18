@@ -5,6 +5,8 @@ on:
     branches:
       - main
   pull_request:
+  schedule:
+    - cron: '0 6 * * 1'
 
 permissions:
   contents: read
@@ -13,6 +15,7 @@ jobs:
   lint-and-test:
     name: Lint and test
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - name: Checkout
         uses: actions/checkout@v6
@@ -33,8 +36,13 @@ jobs:
         with:
           version: v2.15.0
 
+      - name: Vulnerability check (govulncheck)
+        run: |
+          go install golang.org/x/vuln/cmd/govulncheck@latest
+          govulncheck ./...
+
       - name: Tests with race detector
-        run: CGO_ENABLED=1 go test -race -p 2 -count=1 -timeout 300s ./...
+        run: CGO_ENABLED=1 go test -race -p 2 -count=1 -timeout 420s ./...
 
       - name: Benchmark smoke run
         run: go test -run '^$' -bench='Benchmark(SealOpen|Frame)' -benchtime=100ms -benchmem ./tests
@@ -42,6 +50,7 @@ jobs:
   cross-build:
     name: Cross-build matrix
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:

@@ -1,8 +1,8 @@
-# xwall v2.0.0 — Нормативная спецификация протокола
+# xwall v2.1.0 — Нормативная спецификация протокола
 
 [English](PROTOCOL.md) | [Русский](PROTOCOL.ru.md)
 
-Настоящий документ является нормативной спецификацией проводного формата и поведения протокола **xwall v2.0.0**.
+Настоящий документ является нормативной спецификацией проводного формата и поведения протокола **xwall v2.1.0**.
 
 ---
 
@@ -51,7 +51,7 @@
    MLKEM_EK(1568) || PadLen(2 BE, P in 0..1024) || RandomPad(P) || AuthBox(32)
    ```
    - `CipherSuite`: `0x1301` (`AES-128-GCM`), `0x1302` (`AES-256-GCM`, по умолчанию), `0x1303` (`ChaCha20-Poly1305`).
-   - `CarrierMode`: `0x01` (`h2-stream`), `0x02` (`h2-split` / `packet-up`), `0x03` (`memblob`), `0x04` (`blob-async` / XDrop).
+   - `CarrierMode`: `0x01` (`h2-stream`), `0x02` (`h2-split` / `packet-up`), `0x03` (`memblob`), `0x04` (`blob-async` / XDrop), `0x05` (`xmine` / TCP-маскировка под Minecraft Java Edition).
    - `SocketRole`: `0x00` (`Bidirectional`), `0x01` (`UplinkOnly`), `0x02` (`DownlinkOnly`).
 2. **`ServerResp` (`1 669..2 693 Б`):**
    ```text
@@ -113,6 +113,12 @@
 
 ## 4. Транспортные режимы
 
+### 4.0 Клиентский wire-паритет HTTP/2 (`chromeH2Conn`) и защита RFC 9113
+Все клиентские режимы HTTP/2 (`stream`, `split`, `packet-up`) работают поверх собственного мультиплексора `chromeH2Conn` на базе `golang.org/x/net/http2.Framer` + `hpack` и `uTLS` (`HelloChrome_155`, JA4 `t13d1517h2_8daaf6152771_cb7bf5808d99`, `OmitEmptyPsk: true`):
+- **Паритет префейса и flow-control с Chrome 155:** отправляются ровно 4 начальных `SETTINGS` (`1:65536; 2:0; 4:6291456; 6:262144` — без явного `MAX_FRAME_SIZE`, используя значение по умолч. RFC `16 384 Б`), затем начальный `WINDOW_UPDATE = 15 663 105` (`15 MiB` окно соединения) и пополнение на половине окна (`3 MiB` поток / `7.5 MiB` соединение, `~0.4 WU/MiB`).
+- **Отсутствие split-tail записей TLS 1.3:** максимальный батч ограничен `16 370 Б` (`stream`, 5 Б gRPC-префикс) или `16 371 Б` (`split`/`packet-up`, 4 Б длина), что формирует кадры HTTP/2 `DATA` ровно `16 375 Б` (`16 384 Б` с 9-байтным заголовком) и единую запись TLS 1.3 `16 401 Б` без «хвостов».
+- **Строгая проверка входящего трафика (RFC 9113):** `SetMaxReadFrameSize(16384)`, строгий учёт входящего flow-control с коалесирующим 16-KiB буфером потока (защита от memory DoS мелкими кадрами), отклонение `PUSH_PROMISE`, кадров на idle-потоках, некорректных заголовков ответа, `101 Switching Protocols`, невалидного `:status` и расхождений `Content-Length`.
+
 ### 4.1 `stream` (Полнодуплексный HTTP/2 gRPC)
 Один полнодуплексный `POST <path>` с `Content-Type: application/grpc`, `TE: trailers` и 5-байтным gRPC-префиксом (`0x00 || uint32_be(len)`). Работает за Nginx `grpc_pass` через `unix:/dev/shm/xwall.sock` (`h2c`) или встроенный TLS 1.3.
 
@@ -121,7 +127,7 @@
 
 ### 4.3 `packet-up` (Режим для буферизующих CDN / WAF)
 - Downlink: долгоживущий `GET <path>` с `BufferedDownlink: true` и адаптивным ACK-гейтированным `FlushPad` (`SealEnvelopeFlushPad`) для проталкивания коротких интерактивных ответов через буферизующие CDN/прокси без изменения wire-формата v2, а также чистое закрытие без ложных `upstream prematurely closed` в Nginx.
-- Uplink: конечные `POST <split_path>` чанки (`max_each_post_bytes` по умолч. `256 KiB`, `packet_up_concurrency` по умолч. `2`); сервер отвечает **`204 No Content`** после приёма.
+- Uplink: конечные `POST <split_path>` чанки (`max_each_post_bytes` по умолч. `256 KiB`, `packet_up_concurrency` по умолч. `2`); сервер отвечает **`204 No Content`** после приёма. `chromeH2Conn` мгновенно завершает `204`-ответы без ожидания тела и соблюдает `WaitStreamSlot` по лимиту `MAX_CONCURRENT_STREAMS` сервера.
 - Серверный буфер переупорядочивания: ограниченный `8..16 MiB` на uplink.
 - Клиентская отказоустойчивость: таймаут чанка `packetUpPostTimeout = 6 с` с `forceCloseConn`, автоматический ретрай на транзиентных `5xx`, `429` (`Retry-After <= 1 с`) и `408` (до 3 попыток), а также бесшовный rollover соединения при `GOAWAY`.
 - Защита от активного зондирования: единообразные `404` / decoy-ответы без body-length и timing-оракулов (включая незавершённые `POST`).
@@ -142,6 +148,30 @@
   - **Эшелон 1:** Серверный пакетный `DeleteObjects` с обязательным заголовком `Content-MD5` удаляет обработанные `c2s` и устаревшие `s2c` сегменты с ограниченной очередью повторных попыток `flushDeletes` (`maxDeletePending = 4096`, `maxDeleteRetries = 6`).
   - **Эшелон 2:** 1-дневное S3 Lifecycle Rule на префиксе бакета.
   - **Защита транспорта и контроль полосы:** В `S3Backend` и `GDriveBackend` отключены авто-редиректы (`CheckRedirect` возвращает `http.ErrUseLastResponse`); `S3Backend.Put` выполняет до 3 попыток при транзиентных сбоях; опциональный token-bucket `max_rate_mbps` (`0..1000`) ограничивает скорость исходящих `PUT` с авто-клампингом `segment_bytes`.
+
+### 4.5 `XMINE` (TCP-маскировка под Minecraft Java Edition Online Mode, `CarrierMode = 0x05`)
+- **Проводные примитивы (Minecraft Java `1.20.5–26.3`, `protocol_version >= 766`, по умолч. `777` / `26.3`, проверено против vanilla `1.21.11` / `774`):**
+  - `VarInt`: знаковый 32-битный LEB128 без ZigZag, строго `1..5` байт для полей полезной нагрузки; длина кадра пакета строго соответствует `VarInt21FrameDecoder` Netty (`1..3` байта, 21 бит; 4–5-байтовые overlong длины отклоняются).
+  - `String`: `VarInt(byteLen) || UTF-8 bytes` со строгим ограничением длины (`maxPreAuthPacket = 4 096 Б`).
+  - Кадр пакета до шифрования: `VarInt21(packetLen) || VarInt(packetID) || Payload`.
+  - **Legacy Ping (`0xFE`):** различает голый `0xFE` (короткий формат 1.4/1.5), `0xFE 0x01` (полный формат 1.6) и `0xFE 0x01 0xFA` (`MC|PingHost` с таймаут-паритетом ванильного сервера, молча отклоняя невалидные кадры), либо пробрасывает в `fallback_addr`.
+- **Состояние 1 — `Handshake (0x00)` → `Status (nextState = 1)` и `Transfer (nextState = 3)`:**
+  - Клиент отправляет `Handshake (0x00)`: `VarInt(protocolVersion) || String(serverAddress) || Uint16BE(serverPort) || VarInt(nextState)`.
+  - При `nextState == 3` (Transfer, `1.20.5+`) сервер отвечает plaintext `Login Disconnect (0x00)` (`{"translate":"multiplayer.disconnect.transfers_disabled"}`) и чисто закрывает TCP.
+  - При заданном `fallback_addr` сервер подключается к `fallback_addr` (таймаут `5 с`), пересылает сырые байты `Handshake` и запускает двунаправленный проброс с раздельными таймаутами: **`10 с`** для status/начального ответа и **`60 с`** двунаправленный `Play` idle-таймаут для AFK-игроков.
+  - Без `fallback_addr` встроенный SLP-декой принимает как `Status Request (0x00)` (с опциональным `Ping Request (0x01)`), так и прямой `Ping Request (0x01)` без `Status Request`. `Status Response (0x00)` соблюдает точный порядок полей vanilla (`description`, `players`, `version`, `enforcesSecureChat` через `*bool` `enforces_secure_chat` по умолч. `true`, опционально `favicon`), строку `description` для plain MOTD, опускает пустой `sample`, поддерживает явный `max_players: 0` и по умолчанию возвращает честный `online: 0` (либо плавный онлайн с валидными UUIDv4 в `sample` при `fake_online_players: true`).
+- **Состояние 2 — `Login (nextState = 2)` и `O(1)` скрытый предаутентификационный шлюз:**
+  - Клиент отправляет ванильные `Handshake (nextState = 2)` + `Login Start (0x00)` (`Name`: `1..16` печатных ASCII `[0x21..0x7E]`, `UUID`: детерминированный RFC 4122 UUIDv4 через `HKDF-SHA256(PSK, username, "xmine-uuid-v4")`, строго 16 байт для `proto >= 764` без лишних байт). Битый `Login Start` или неожиданные пакеты логина получают побайтово точные ванильные ответы `Login Disconnect (0x00)` (`DecoderException`, `found N bytes extra`, `IllegalStateException: Protocol error`). При несовпадении версии протокола (без `fallback_addr`) сервер немедленно отвечает plaintext `Login Disconnect (0x00)` (`{"translate":"multiplayer.disconnect.incompatible","with":["<version_name>"]}`).
+  - Сервер отправляет `Encryption Request (0x01)` с пустым `ServerID`, 1024-битным RSA SPKI ключом (`pubKeyDER`, `162 Б`), свежим 4-байтным `verify_token` и `Bool(true)` (`should_authenticate` при `protocolVersion >= 766`).
+  - Клиент извлекает модуль `N` (`128 Б`) из `pubKeyDER`, вычисляет `gateKey = HKDF-SHA256(PSK, nil, "xmine-gate-key-v1", 32)` и `userID = SHA384("xwall-uid" || PSK)[:8]`. Методом полного 128-байтового rejection sampling (`0 < Field1 < N` и `0 < Field2 < N`, сохраняя равномерность `Field2[0] == N[0]`) клиент вычисляет `mask = HKDF-SHA256(serverPubKey, pubKeyDER || verify_token || Field1, "xmine-uid-mask-v1", 8)`, `maskedUID = userID XOR mask`, `tag = HMAC-SHA256(gateKey, "xmine-gate-v1" || pubKeyDER || verify_token || Field1 || maskedUID)` и `Field2 = tag(32 Б) || maskedUID(8 Б) || rand_pad(88 Б)`, отправляя `Encryption Response (0x01)`.
+  - Сервер применяет per-IP лимитер (по умолч. `100/s`, burst `200`) и короткий replay-кэш по `Field1[:16]`, затем восстанавливает `candidateUID = Field2[32:40] XOR mask`, выполняет 1 `O(1)` поиск под коротким `RLock` (не держа лок во время криптографии) и ровно 1 HMAC (или 1 фиктивный HMAC при промахе).
+  - **Несовпадение HMAC (обычный игрок / зонд):** сервер безусловно выполняет оба RSA-1024 PKCS#1 v1.5 расшифрования (`Field1` и `Field2`, устраняя 1-vs-2 RSA timing oracle). При валидном `shared_secret` (`16 Б`) и `verify_token` включается стандартный Mojang **`AES-128-CFB8`** (`key = IV = shared_secret`), после чего выполняется либо мост на `fallback_addr` (с `60 с` двунаправленным `Play` idle-таймаутом), либо реалистичная задержка `120..260 мс` (имитация Mojang sessionserver) перед отправкой шифрованного `Login Disconnect (0x00)` (`kick_message`, по умолч. `{"translate":"multiplayer.disconnect.unverified_username"}`).
+- **Серверный пост-гейт пролог, `AES-128-CTR` и фрейминг:**
+  - Авторизованное соединение `xwall` мгновенно переводит оба направления на `AES-128-CTR` с ключами `HKDF-SHA256(PSK, salt = verify_token || Field1 || Field2[:32], info = "xmine-ctr-v1", len=64)` → `c2s_key(16) || c2s_iv(16) || s2c_key(16) || s2c_iv(16)`.
+  - **Server-First пролог и Fail-Fast авторизация:** сразу после перехода на `AES-128-CTR` сервер первым отправляет компактный зашифрованный `s2c`-пролог (`"XMP\x01" || uint16BE(padLen) || randPad(96..288 Б)`, итого `102..294 Б`). Клиент ожидает пролог (таймаут `5 с`); чистый EOF или несовпадающий заголовок (напр., ванильный `AES-CFB8` кик) немедленно возвращают `carrier.ErrPermanent` + `carrier.ErrAuthRejected` для fail-fast (`< 200 мс`) при неверном PSK или удалённом пользователе.
+  - **Чанкированный PQ `ClientInit`:** после получения серверного пролога клиент отправляет первый фрейм (PQ `ClientInit`) чанками `320..640 Б` с микро-паузами `2..8 мс`, устраняя монолитный многокилобайтный client-first burst. Последующие сообщения используют `uint32BE(len) || payload` (`len <= 256 KiB`) с пулированными буферами (`pool_size` по умолч. `1`).
+  - **Область действия `max_upload_mbps`:** опция `max_upload_mbps` (`0` = без ограничений, либо `0.5..1000`, burst `128 KiB`) применяет общий для транспорта клиентский лимит в `SendBatch` (с обходом control/close и пробуждением на `BeginClose`) и **серверный per-session агрегированный лимит исключительно для Lane-2 bulk TCP** внутри `internal/mux` (после расшифровки/демультиплексирования, так что Lane-0 control/close и Lane-1 UDP полностью обходят лимит). Интерактивные TCP-потоки (`<= 4 KiB` накопленного чтения) с короткими кадрами (`< 512 Б`) обходят bulk-долг через `tryInteractive` (burst `16 KiB`, списанный из общего бакета сессии), потоки свыше `4 KiB` эскалируются на bulk-шейпинг, а непогашенный долг корректно переносится при истечении read deadline.
+  - Опция `proxy_protocol: true` (при доверенных пирах / `trust_proxy_headers: true`) разбирает `PROXY v1/v2` для per-IP rate limiting за `nginx stream{}`. При отсутствии порта клиент резолвит DNS SRV `_minecraft._tcp.<host>` (отклоняя loopback/private цели без `allow_private_targets`) с откатом к порту `25565`.
 
 ---
 
@@ -165,10 +195,15 @@
 - **Fail-Fast постоянных ошибок и распространение `SessionClose`:** `Session.Start()` немедленно завершается на неповторяемых ошибках носителя (`carrier.ErrPermanent`, напр. несовпадение `tls_cert_sha256`, и `carrier.ErrAuthRejected`, напр. отказ HTTP `404`). Серверный `KickUser` / `DELETE /api/v1/users/{name}` отправляет `EnvelopeFlagSessionClose`, мгновенно закрывая клиентскую `mux.Session` и локальные проксируемые TCP-сокеты.
 - **Надгробия закрытых сессий/UDP-потоков (`closedSessions` / `closedUDPFlows`) и лимит потоков:** `closedSessions` блокирует повторное прикрепление запоздалых линков после `Session.Close`, срабатывания `reaper` или `KickUser`; `closedUDPFlows` (TTL `30 с`, лимит `4096`) не допускает воскрешения закрытых UDP-потоков запоздалыми пакетами. Одновременные FullCone UDP-потоки жёстко ограничены лимитом **`MaxUDPFlowsPerSession = 128`** на сессию для защиты от исчерпания сокетов и памяти.
 - **Pre-KEM квотирование сессий (`SetUserQuotaChecker`):** Проверяет лимит активных сессий пользователя до декапсуляции ML-KEM-1024, защищая CPU от перегрузки.
-- **Singleflight инициализация сессии:** В `xwallclient` сериализует холодный запуск с таймаутами по типу транспорта: `15 с` для `h2` и `45 с` для `xdrop`.
+- **Singleflight инициализация сессии:** В `xwallclient` сериализует холодный запуск с таймаутами по типу транспорта: `15 с` для `h2` / `xmine` и `45 с` для `xdrop`.
 - **Безусловный запрет IPv4-mapped IPv6 и SSRF-защита (`allow_private_targets: false`):** Адреса IPv4-mapped IPv6 (`::ffff:0:0:0/96`) **безусловно отклоняются** на всех локальных входных интерфейсах (`SOCKS5 TCP`, `SOCKS5 UDP` и `HTTP CONNECT`), в wire-кодеке адресов и в серверных исходящих резолверах — независимо от значения `allow_private_targets`. При `allow_private_targets: false` дополнительно блокируются loopback, RFC1918, link-local/metadata (`168.63.129.16/32`), CGNAT, benchmark, `0.0.0.0/8`, `240.0.0.0/4`, хосты `decoy_url` и расширенные неглобальные IPv6-префиксы для TCP и UDP (а также для пользовательских диалеров через `wrapSafeCustomDial`).
 
 ### 5.4 Иерархия блокировок
 Строгий порядок (инверсия запрещена):
 `ServerRegistry.mu -> Session.mu -> Stream.mu -> schedQueue.mu`
 Листовые мьютексы: `Session.retxMu`, `linkConn.rttMu`, `UDPFlow.rxMu`.
+
+### 5.5 Share URI, CLI и Control API
+- **Канонический `xwall://` URI (`config.ParseURI` / `xwallclient.ValidateURI`):** поддерживает режимы HTTP/2 (`stream`, `split`, `packet-up`) и `XMINE` (`xwall://<psk>@<host>:<port>?mode=xmine&pbk=<b64url>[&mc_ver=777&mc_host=<host>&mc_user=<name>&ul_mbps=<n>&pool=1&idle=120s&cipher=aes-256-gcm]#<name>`). Литеральные IPv6-адреса в authority обязаны быть в квадратных скобках (`[ipv6]:port`); неэкранированный IPv6 и управляющие символы в `#fragment` (`> 128` рун или C0/C1/DEL) отклоняются с `ErrInvalidURI`.
+- **CLI-утилиты:** `xwall check -c <config.json> [-type auto|server|client]` проверяет конфиги без открытия сокетов; `xwall ctl -c <server.json> <status|users|useradd <name> [-psk <base64url>]|userdel <name>|kick <name>>` читает `api_listen`/`api_token` из `server.json` и управляет loopback Control API с явно отключёнными HTTP-редиректами (`CheckRedirect` возвращает `http.ErrUseLastResponse`) для защиты Bearer-токена от утечки.
+- **Эфемерные изменения Control API:** `POST /api/v1/users` и `DELETE /api/v1/users/{name}` применяются мгновенно в памяти и явно возвращают `"persistent": false`, напоминая оператору обновить `server.json` (или выполнить `SIGHUP`) для сохранения после перезапуска.

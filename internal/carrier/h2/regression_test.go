@@ -653,8 +653,7 @@ func TestH2ShouldMarkConnBrokenFullStreamsPool(t *testing.T) {
 	}
 	defer func() { _ = raw.Close() }()
 
-	h2t := &http2.Transport{AllowHTTP: true} //nolint:staticcheck // testing *http2.ClientConn directly
-	cc, err := h2t.NewClientConn(raw)        //nolint:staticcheck // testing *http2.ClientConn directly
+	cc, err := newChromeH2Conn(raw)
 	if err != nil {
 		t.Fatal(err)
 	}

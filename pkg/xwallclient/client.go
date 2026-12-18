@@ -15,6 +15,7 @@ import (
 	"github.com/redwall-core/xwall/v2/internal/carrier"
 	"github.com/redwall-core/xwall/v2/internal/carrier/h2"
 	"github.com/redwall-core/xwall/v2/internal/carrier/xdrop"
+	"github.com/redwall-core/xwall/v2/internal/carrier/xmine"
 	"github.com/redwall-core/xwall/v2/internal/config"
 	"github.com/redwall-core/xwall/v2/internal/crypto"
 	"github.com/redwall-core/xwall/v2/internal/mux"
@@ -77,12 +78,23 @@ type XDropConfig struct {
 	MaxRateMbps             int
 }
 
+// XMineConfig configures the XMINE Minecraft Java Edition TCP masquerade
+// carrier when Config.Transport == "xmine".
+type XMineConfig struct {
+	ProtocolVersion int
+	ServerAddress   string
+	Username        string
+	MaxUploadMbps   float64
+}
+
 // Config configures an embeddable xwall v2 client.
 type Config struct {
-	// Transport selects the carrier transport ("h2" default, or "xdrop").
+	// Transport selects the carrier transport ("h2" default, "xdrop", or "xmine").
 	Transport string
 	// XDrop configures the XDrop cloud storage carrier when Transport == "xdrop".
 	XDrop *XDropConfig
+	// XMine configures the XMINE Minecraft masquerade carrier when Transport == "xmine".
+	XMine *XMineConfig
 	// ServerAddr is the primary xwall server endpoint in host:port form.
 	ServerAddr string
 	// DownlinkAddr is an optional separate host:port endpoint for downlink
@@ -384,6 +396,14 @@ func normalizeConfig(cfg Config) (*config.ClientConfig, time.Duration, error) {
 			MaxRateMbps:             cfg.XDrop.MaxRateMbps,
 		}
 	}
+	if cfg.XMine != nil {
+		icfg.XMine = &config.XMineClientConfig{
+			ProtocolVersion: cfg.XMine.ProtocolVersion,
+			ServerAddress:   strings.TrimSpace(cfg.XMine.ServerAddress),
+			Username:        strings.TrimSpace(cfg.XMine.Username),
+			MaxUploadMbps:   cfg.XMine.MaxUploadMbps,
+		}
+	}
 	if err := icfg.Validate(); err != nil {
 		return nil, 0, err
 	}
@@ -476,7 +496,8 @@ func (c *Client) dialAndStartSession(ctx context.Context) (*mux.Session, carrier
 		return nil, nil, err
 	}
 	var tr carrier.Transport
-	if c.cfg.IsXDrop() {
+	switch {
+	case c.cfg.IsXDrop():
 		bCfg := c.cfg.XDrop.ToBackendConfig()
 		bCfg.S3.Allow403NotFound = true
 		bCfg.S3.RootCAs = c.rootCAs
@@ -511,7 +532,28 @@ func (c *Client) dialAndStartSession(ctx context.Context) (*mux.Session, carrier
 			_ = backend.Close()
 			return nil, nil, err
 		}
-	} else {
+	case c.cfg.IsXMine():
+		xmCfg := xmine.ClientConfig{
+			ServerAddr:      c.cfg.ServerAddr,
+			ServerAddress:   c.cfg.XMine.ServerAddress,
+			ProtocolVersion: c.cfg.XMine.ProtocolVersion,
+			Username:        c.cfg.XMine.Username,
+			ServerPubKey:    c.cfg.ServerPubKeyBytes[:],
+			PSK:             c.cfg.PSKBytes[:],
+			MaxUploadMbps:   c.cfg.XMine.MaxUploadMbps,
+			BindAddr:        c.cfg.BindAddr,
+		}
+		if c.baseDialer != nil {
+			bd := c.baseDialer
+			xmCfg.DialBase = func(dctx context.Context, network, addr string) (net.Conn, error) {
+				return bd(dctx, network, addr)
+			}
+		}
+		tr, err = xmine.NewClientTransport(xmCfg)
+		if err != nil {
+			return nil, nil, err
+		}
+	default:
 		trCfg := h2.ClientConfig{
 			ServerAddr:            c.cfg.ServerAddr,
 			DownlinkAddr:          c.cfg.DownlinkAddr,

@@ -193,7 +193,11 @@ type ServerConfig struct {
 	MaxGlobalUDPFlows    int
 	MaxGlobalStreams     int
 	PingInterval         time.Duration
-	UserAllowed          func(userName string, credGen uint64) bool
+	// MaxUploadMbps optionally caps server-side inbound Lane-2 bulk TCP upload
+	// throughput per session (aggregate across all bulk streams in the session,
+	// 128 KiB burst). Lane-0 control/close and Lane-1 UDP/interactive TCP bypass it.
+	MaxUploadMbps float64
+	UserAllowed   func(userName string, credGen uint64) bool
 }
 
 type linkConn struct {
@@ -549,6 +553,7 @@ type Session struct {
 	poolDialStagger      time.Duration
 	stallAckTimeout      time.Duration
 	udpIdleTimeout       time.Duration
+	uploadPacer          *uploadTokenBucket
 	accept               func(s *Stream)
 	acceptUDP            func(f *UDPFlow)
 	registry             *ServerRegistry
@@ -4975,6 +4980,9 @@ func (r *ServerRegistry) AttachLink(lnk carrier.Link, sealer *crypto.Sealer, ope
 			sess.udpIdleTimeout = 0
 		} else if r.cfg.UDPIdleTimeout > 0 {
 			sess.udpIdleTimeout = r.cfg.UDPIdleTimeout
+		}
+		if r.cfg.MaxUploadMbps > 0 {
+			sess.uploadPacer = newUploadTokenBucket(r.cfg.MaxUploadMbps)
 		}
 		r.sessions[key] = sess
 		r.userSessions[userName]++

@@ -605,3 +605,161 @@ func TestXDropConfigValidation(t *testing.T) {
 		}
 	}
 }
+
+func TestXMineServerConfigMultilineMOTD(t *testing.T) {
+	maxP := 40
+	okCfg := &XMineServerConfig{
+		ProtocolVersion: 774,
+		VersionName:     "1.21.11",
+		MOTD:            "§aNordic SMP §8| §fVanilla 1.21+\n§7Survival & Redstone §8• §eEU-North",
+		MaxPlayers:      &maxP,
+	}
+	if err := okCfg.Validate(); err != nil {
+		t.Fatalf("expected two-line MOTD with LF to be valid, got: %v", err)
+	}
+	for _, bad := range []string{"Line1\r\nLine2", "Null\x00Byte", "Bell\x07Char", "NEL\u0085Char", "BadUTF8\xc0\xaf"} {
+		badCfg := &XMineServerConfig{MOTD: bad}
+		if err := badCfg.Validate(); !errors.Is(err, ErrInvalidConfig) {
+			t.Fatalf("expected MOTD %q to fail validation, got: %v", bad, err)
+		}
+	}
+}
+
+func TestXMineConfigJSONUnmarshalAndValidate(t *testing.T) {
+	t.Run("server_protocol_version_774_preserved", func(t *testing.T) {
+		var cfg XMineServerConfig
+		if err := json.Unmarshal([]byte(`{"protocol_version":774,"version_name":"1.21.11"}`), &cfg); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		if cfg.ProtocolVersion != 774 {
+			t.Fatalf("after unmarshal: got protocol_version=%d, want 774", cfg.ProtocolVersion)
+		}
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("validate: %v", err)
+		}
+		if cfg.ProtocolVersion != 774 {
+			t.Fatalf("after validate: got protocol_version=%d, want 774", cfg.ProtocolVersion)
+		}
+	})
+
+	t.Run("server_protocol_version_zero_rejected", func(t *testing.T) {
+		var cfg XMineServerConfig
+		if err := json.Unmarshal([]byte(`{"protocol_version":0}`), &cfg); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		if err := cfg.Validate(); !errors.Is(err, ErrInvalidConfig) {
+			t.Fatalf("expected ErrInvalidConfig for protocol_version=0, got %v", err)
+		}
+	})
+
+	t.Run("server_protocol_version_omitted_defaults_to_777", func(t *testing.T) {
+		var cfg XMineServerConfig
+		if err := json.Unmarshal([]byte(`{}`), &cfg); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("validate: %v", err)
+		}
+		if cfg.ProtocolVersion != DefaultXMineProtocolVersion {
+			t.Fatalf("got protocol_version=%d, want %d", cfg.ProtocolVersion, DefaultXMineProtocolVersion)
+		}
+	})
+
+	t.Run("server_max_players_zero_and_67", func(t *testing.T) {
+		var cfg0 XMineServerConfig
+		if err := json.Unmarshal([]byte(`{"max_players":0}`), &cfg0); err != nil {
+			t.Fatalf("unmarshal 0: %v", err)
+		}
+		if err := cfg0.Validate(); err != nil {
+			t.Fatalf("validate 0: %v", err)
+		}
+		if cfg0.MaxPlayers == nil || *cfg0.MaxPlayers != 0 || cfg0.EffectiveMaxPlayers() != 0 {
+			t.Fatalf("expected max_players=0, got %v", cfg0.MaxPlayers)
+		}
+
+		var cfg67 XMineServerConfig
+		if err := json.Unmarshal([]byte(`{"max_players":67}`), &cfg67); err != nil {
+			t.Fatalf("unmarshal 67: %v", err)
+		}
+		if err := cfg67.Validate(); err != nil {
+			t.Fatalf("validate 67: %v", err)
+		}
+		if cfg67.MaxPlayers == nil || *cfg67.MaxPlayers != 67 || cfg67.EffectiveMaxPlayers() != 67 {
+			t.Fatalf("expected max_players=67, got %v", cfg67.MaxPlayers)
+		}
+	})
+
+	t.Run("server_enforces_secure_chat_optional", func(t *testing.T) {
+		var cfgDefault XMineServerConfig
+		if err := json.Unmarshal([]byte(`{}`), &cfgDefault); err != nil {
+			t.Fatalf("unmarshal default: %v", err)
+		}
+		if err := cfgDefault.Validate(); err != nil {
+			t.Fatalf("validate default: %v", err)
+		}
+		if cfgDefault.EnforcesSecureChat != nil || !cfgDefault.EffectiveEnforcesSecureChat() {
+			t.Fatalf("expected default enforces_secure_chat=true, got ptr=%v eff=%v", cfgDefault.EnforcesSecureChat, cfgDefault.EffectiveEnforcesSecureChat())
+		}
+
+		var cfgFalse XMineServerConfig
+		if err := json.Unmarshal([]byte(`{"enforces_secure_chat":false}`), &cfgFalse); err != nil {
+			t.Fatalf("unmarshal false: %v", err)
+		}
+		if err := cfgFalse.Validate(); err != nil {
+			t.Fatalf("validate false: %v", err)
+		}
+		if cfgFalse.EnforcesSecureChat == nil || cfgFalse.EffectiveEnforcesSecureChat() {
+			t.Fatalf("expected enforces_secure_chat=false, got ptr=%v eff=%v", cfgFalse.EnforcesSecureChat, cfgFalse.EffectiveEnforcesSecureChat())
+		}
+
+		var cfgTrue XMineServerConfig
+		if err := json.Unmarshal([]byte(`{"enforces_secure_chat":true}`), &cfgTrue); err != nil {
+			t.Fatalf("unmarshal true: %v", err)
+		}
+		if err := cfgTrue.Validate(); err != nil {
+			t.Fatalf("validate true: %v", err)
+		}
+		if cfgTrue.EnforcesSecureChat == nil || !cfgTrue.EffectiveEnforcesSecureChat() {
+			t.Fatalf("expected enforces_secure_chat=true, got ptr=%v eff=%v", cfgTrue.EnforcesSecureChat, cfgTrue.EffectiveEnforcesSecureChat())
+		}
+	})
+
+	t.Run("client_protocol_version_774_preserved", func(t *testing.T) {
+		var cfg XMineClientConfig
+		if err := json.Unmarshal([]byte(`{"protocol_version":774}`), &cfg); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		if cfg.ProtocolVersion != 774 {
+			t.Fatalf("after unmarshal: got protocol_version=%d, want 774", cfg.ProtocolVersion)
+		}
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("validate: %v", err)
+		}
+		if cfg.ProtocolVersion != 774 {
+			t.Fatalf("after validate: got protocol_version=%d, want 774", cfg.ProtocolVersion)
+		}
+	})
+
+	t.Run("client_protocol_version_zero_rejected", func(t *testing.T) {
+		var cfg XMineClientConfig
+		if err := json.Unmarshal([]byte(`{"protocol_version":0}`), &cfg); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		if err := cfg.Validate(); !errors.Is(err, ErrInvalidConfig) {
+			t.Fatalf("expected ErrInvalidConfig for protocol_version=0, got %v", err)
+		}
+	})
+
+	t.Run("client_protocol_version_omitted_defaults_to_777", func(t *testing.T) {
+		var cfg XMineClientConfig
+		if err := json.Unmarshal([]byte(`{}`), &cfg); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("validate: %v", err)
+		}
+		if cfg.ProtocolVersion != DefaultXMineProtocolVersion {
+			t.Fatalf("got protocol_version=%d, want %d", cfg.ProtocolVersion, DefaultXMineProtocolVersion)
+		}
+	})
+}

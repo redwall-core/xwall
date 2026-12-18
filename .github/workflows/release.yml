@@ -11,6 +11,7 @@ jobs:
   build:
     name: Test and build release artifacts
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     permissions:
       contents: read
     steps:
@@ -26,7 +27,7 @@ jobs:
         run: go vet ./...
 
       - name: Tests with race detector
-        run: CGO_ENABLED=1 go test -race -p 2 -count=1 -timeout 300s ./...
+        run: CGO_ENABLED=1 go test -race -p 2 -count=1 -timeout 420s ./...
 
       - name: Build release binaries
         run: |

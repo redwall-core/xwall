@@ -1,8 +1,10 @@
-// Command xwall is the CLI entrypoint of the Red Wall transport (v2.0.0):
+// Command xwall is the CLI entrypoint of the Red Wall transport (HTTP/2, XDrop & XMINE):
 //
 //	xwall keygen                  generate a server keypair and PSK
 //	xwall gentoken                generate a 32-byte Control API Bearer token
 //	xwall adduser [name]          generate a named user PSK block and URI
+//	xwall check -c config.json    validate a server or client JSON config
+//	xwall ctl -c server.json ...  query or manage a running server via Control API
 //	xwall server -c server.json   run a server endpoint
 //	xwall client -c client.json   run a client endpoint
 //	xwall client -u xwall://...   run a client from a share URI
@@ -24,6 +26,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"syscall"
@@ -32,6 +35,7 @@ import (
 	"github.com/redwall-core/xwall/v2/internal/carrier"
 	"github.com/redwall-core/xwall/v2/internal/carrier/h2"
 	"github.com/redwall-core/xwall/v2/internal/carrier/xdrop"
+	"github.com/redwall-core/xwall/v2/internal/carrier/xmine"
 	"github.com/redwall-core/xwall/v2/internal/config"
 	"github.com/redwall-core/xwall/v2/internal/crypto"
 	"github.com/redwall-core/xwall/v2/internal/mux"
@@ -40,26 +44,64 @@ import (
 
 const shutdownTimeout = 10 * time.Second
 
-// usage is printed on incorrect invocation.
-const usage = `xwall — Red Wall HTTP/2 + E2E PQ transport (v2.0.0)
+func usageText() string {
+	return fmt.Sprintf(`xwall — Red Wall E2E PQ transport (HTTP/2, XDrop & XMINE) (%s)
 
 Usage:
   xwall keygen                               Generate X25519 server keypair and PSK
   xwall gentoken                             Generate a 32-byte Control API Bearer token
-  xwall adduser [name]                       Generate user PSK JSON block and URI template
+  xwall adduser [-transport=all|h2|xmine] [name]
+                                             Generate user PSK JSON block and URI template(s)
+  xwall check -c config.json                 Validate server or client JSON configuration
+  xwall ctl -c server.json <cmd>             Manage running server via local Control API:
+                                               status | users | useradd <name> | userdel <name> | kick <name>
   xwall server -c server.json                Run server endpoint
   xwall client -c client.json [-l addr]      Run client endpoint from JSON config
   xwall client -u "xwall://..." [-l addr]    Run client endpoint from share URI
   xwall version                              Print build version information
-`
+`, version)
+}
 
 // Build metadata stamped via -ldflags "-X main.version=..." at release time;
-// the defaults identify development builds.
+// the defaults identify development builds and fall back to runtime/debug VCS info.
 var (
 	version   = "dev"
 	commit    = "none"
 	buildDate = "unknown"
 )
+
+func resolvedBuildInfo() (ver, rev, built string) {
+	ver, rev, built = version, commit, buildDate
+	bi, ok := debug.ReadBuildInfo()
+	if !ok {
+		return ver, rev, built
+	}
+	var vcsRev, vcsTime string
+	var vcsModified bool
+	for _, s := range bi.Settings {
+		switch s.Key {
+		case "vcs.revision":
+			vcsRev = s.Value
+		case "vcs.time":
+			vcsTime = s.Value
+		case "vcs.modified":
+			vcsModified = s.Value == "true"
+		}
+	}
+	if rev == "none" && vcsRev != "" {
+		if len(vcsRev) > 12 {
+			vcsRev = vcsRev[:12]
+		}
+		if vcsModified {
+			vcsRev += "-dirty"
+		}
+		rev = vcsRev
+	}
+	if built == "unknown" && vcsTime != "" {
+		built = vcsTime
+	}
+	return ver, rev, built
+}
 
 func main() {
 	os.Exit(run(os.Args[1:]))
@@ -69,7 +111,7 @@ func main() {
 // stays trivially testable.
 func run(args []string) int {
 	if len(args) == 0 {
-		fmt.Fprint(os.Stderr, usage)
+		fmt.Fprint(os.Stderr, usageText())
 		return 2
 	}
 
@@ -84,14 +126,19 @@ func run(args []string) int {
 		err = runGenToken(args[1:])
 	case "adduser":
 		err = runAddUser(args[1:])
+	case "check":
+		err = runCheck(args[1:])
+	case "ctl":
+		err = runCtl(ctx, args[1:])
 	case "version", "-version", "--version":
-		fmt.Printf("xwall %s (commit %s, built %s)\n", version, commit, buildDate)
+		ver, rev, built := resolvedBuildInfo()
+		fmt.Printf("xwall %s (commit %s, built %s)\n", ver, rev, built)
 	case "server":
 		err = runServer(ctx, args[1:])
 	case "client":
 		err = runClient(ctx, args[1:])
 	default:
-		fmt.Fprint(os.Stderr, usage)
+		fmt.Fprint(os.Stderr, usageText())
 		return 2
 	}
 	if err != nil {
@@ -140,14 +187,25 @@ func runGenToken(args []string) error {
 }
 
 // runAddUser generates a fresh PSK for a named user and prints a ready-to-paste
-// server.json user entry alongside an example xwall:// share URI.
+// server.json user entry alongside example xwall:// share URI(s).
 func runAddUser(args []string) error {
-	if len(args) > 1 {
+	fs := flag.NewFlagSet("adduser", flag.ContinueOnError)
+	transport := fs.String("transport", "all", "URI template transport: all, h2, or xmine")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() > 1 {
 		return errors.New("adduser accepts at most one [name] argument")
 	}
+	tr := strings.ToLower(strings.TrimSpace(*transport))
+	switch tr {
+	case "all", "h2", "xmine":
+	default:
+		return fmt.Errorf("invalid -transport %q, want all, h2, or xmine", *transport)
+	}
 	name := "user1"
-	if len(args) == 1 && args[0] != "" {
-		name = args[0]
+	if fs.NArg() == 1 {
+		name = fs.Arg(0)
 	}
 	if err := config.ValidateUserName(name); err != nil {
 		return err
@@ -168,12 +226,19 @@ func runAddUser(args []string) error {
 	if err != nil {
 		return err
 	}
-	fmt.Printf("%s\n\nURI example:\nxwall://%s@<host>:443?pbk=<server_pub_key>&sni=<domain>&path=<secret_path>#%s\n", rawJSON, pskB64, name)
+	fmt.Printf("%s\n", rawJSON)
+	if tr == "all" || tr == "h2" {
+		fmt.Printf("\nH2 URI example:\nxwall://%s@<host>:443?pbk=<server_pub_key>&sni=<domain>&path=<secret_path>#%s\n", pskB64, name)
+	}
+	if tr == "all" || tr == "xmine" {
+		fmt.Printf("\nXMINE URI example:\nxwall://%s@<host>:25565?mode=xmine&pbk=<server_pub_key>&mc_ver=%d&mc_user=<mc_user>&ul_mbps=0&pool=1#%s\n",
+			pskB64, config.DefaultXMineProtocolVersion, name)
+	}
 	return nil
 }
 
-// runServer starts the HTTP/2 (h2c or tls) carrier server, Control API / stats
-// endpoints, and gracefully drains on ctx cancellation.
+// runServer starts the configured carrier server (HTTP/2, XDrop, or XMINE),
+// Control API / stats endpoints, and gracefully drains on ctx cancellation.
 func runServer(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("server", flag.ContinueOnError)
 	cfgPath := fs.String("c", "", "path to server JSON configuration")
@@ -212,21 +277,28 @@ func runServer(ctx context.Context, args []string) error {
 			decoyTarget = u.Host
 		}
 	}
+	var serverMaxUploadMbps float64
+	if cfg.Transport == "xmine" && cfg.XMine != nil {
+		serverMaxUploadMbps = cfg.XMine.MaxUploadMbps
+	}
 	registry := mux.NewServerRegistry(runCtx, mux.ServerConfig{
-		Accept:      proxy.NewOutboundHandlerWithConfig(runCtx, decoyTarget, cfg.AllowPrivateTargets),
-		AcceptUDP:   proxy.NewUDPOutboundHandlerWithConfig(runCtx, decoyTarget, cfg.AllowPrivateTargets),
-		IdleTimeout: time.Duration(cfg.SessionIdleTimeoutSec) * time.Second,
-		MaxMemoryMB: maxMemMB,
-		UserAllowed: srvCtx.IsCredentialActive,
+		Accept:        proxy.NewOutboundHandlerWithConfig(runCtx, decoyTarget, cfg.AllowPrivateTargets),
+		AcceptUDP:     proxy.NewUDPOutboundHandlerWithConfig(runCtx, decoyTarget, cfg.AllowPrivateTargets),
+		IdleTimeout:   time.Duration(cfg.SessionIdleTimeoutSec) * time.Second,
+		MaxMemoryMB:   maxMemMB,
+		MaxUploadMbps: serverMaxUploadMbps,
+		UserAllowed:   srvCtx.IsCredentialActive,
 	})
 	registry.RegisterUsers(cfg.UserNames())
 	srvCtx.SetUserQuotaChecker(registry.CheckSessionQuota)
 
 	var (
-		h2Srv   *h2.Server
-		xdropLn *xdrop.ServerListener
+		h2Srv    *h2.Server
+		xdropLn  *xdrop.ServerListener
+		xmineSrv *xmine.Server
 	)
-	if cfg.Transport == "xdrop" {
+	switch cfg.Transport {
+	case "xdrop":
 		bCfg := cfg.XDrop.ToBackendConfig()
 		if xdrop.ResolveDiscoveryMode(cfg.XDrop.DiscoveryMode, len(cfg.UserCredentials)) == xdrop.DiscoveryGet {
 			bCfg.S3.Allow403NotFound = true
@@ -248,7 +320,31 @@ func runServer(ctx context.Context, args []string) error {
 			_ = registry.Close()
 			return err
 		}
-	} else {
+	case "xmine":
+		xmineSrv, err = xmine.NewServer(xmine.ServerConfig{
+			Listen: cfg.Listen,
+			SrvCtx: srvCtx,
+			OnLink: func(link carrier.Link, peer *crypto.PeerInfo, sealer *crypto.Sealer, opener *crypto.Opener) error {
+				return registry.AttachLink(link, sealer, opener, peer)
+			},
+			ProtocolVersion:    cfg.XMine.ProtocolVersion,
+			VersionName:        cfg.XMine.VersionName,
+			MOTD:               cfg.XMine.MOTD,
+			MaxPlayers:         cfg.XMine.MaxPlayers,
+			FakeOnlinePlayers:  cfg.XMine.FakeOnlinePlayers,
+			EnforcesSecureChat: cfg.XMine.EnforcesSecureChat,
+			FaviconPath:        cfg.XMine.FaviconPath,
+			KickMessage:        cfg.XMine.KickMessage,
+			FallbackAddr:       cfg.XMine.FallbackAddr,
+			ProxyProtocol:      cfg.XMine.ProxyProtocol,
+			TrustProxyHeaders:  cfg.TrustProxyHeaders,
+		})
+		if err != nil {
+			cancelRun()
+			_ = registry.Close()
+			return err
+		}
+	default:
 		h2Srv, err = h2.NewServer(buildServerH2Config(cfg, srvCtx, func(link carrier.Link, peer *crypto.PeerInfo, sealer *crypto.Sealer, opener *crypto.Opener) error {
 			return registry.AttachLink(link, sealer, opener, peer)
 		}))
@@ -265,6 +361,9 @@ func runServer(ctx context.Context, args []string) error {
 		}
 		if xdropLn != nil {
 			_ = xdropLn.Close()
+		}
+		if xmineSrv != nil {
+			_ = xmineSrv.Close()
 		}
 	}
 
@@ -316,18 +415,24 @@ func runServer(ctx context.Context, args []string) error {
 		}()
 	}
 
-	if xdropLn != nil {
+	switch {
+	case xdropLn != nil:
 		log.Printf("xwall v2 server starting (transport=xdrop, backend=%s, prefix=%s)", cfg.XDrop.Backend, cfg.XDrop.Prefix)
-	} else {
+	case xmineSrv != nil:
+		log.Printf("xwall v2 server starting on %s (transport=xmine, proto=%d, version=%s)", cfg.Listen, cfg.XMine.ProtocolVersion, cfg.XMine.VersionName)
+	default:
 		log.Printf("xwall v2 server starting on %s (transport=%s, path=%s)", cfg.Listen, cfg.Transport, cfg.Path)
 	}
 	errCh := make(chan error, 1)
 	go func() {
 		defer close(errCh)
 		var serr error
-		if xdropLn != nil {
+		switch {
+		case xdropLn != nil:
 			serr = serveXDropListener(runCtx, xdropLn, srvCtx, registry)
-		} else {
+		case xmineSrv != nil:
+			serr = xmineSrv.Start(runCtx)
+		default:
 			serr = h2Srv.Start(runCtx)
 		}
 		if serr != nil && runCtx.Err() == nil {
@@ -412,7 +517,8 @@ func runClient(ctx context.Context, args []string) error {
 	}
 
 	var tr carrier.Transport
-	if cfg.IsXDrop() {
+	switch {
+	case cfg.IsXDrop():
 		bCfg := cfg.XDrop.ToBackendConfig()
 		bCfg.S3.Allow403NotFound = true
 		if bCfg.S3.BindAddr == "" {
@@ -435,7 +541,21 @@ func runClient(ctx context.Context, args []string) error {
 			_ = backend.Close()
 			return err
 		}
-	} else {
+	case cfg.IsXMine():
+		tr, err = xmine.NewClientTransport(xmine.ClientConfig{
+			ServerAddr:      cfg.ServerAddr,
+			ServerAddress:   cfg.XMine.ServerAddress,
+			ProtocolVersion: cfg.XMine.ProtocolVersion,
+			Username:        cfg.XMine.Username,
+			ServerPubKey:    cfg.ServerPubKeyBytes[:],
+			PSK:             cfg.PSKBytes[:],
+			MaxUploadMbps:   cfg.XMine.MaxUploadMbps,
+			BindAddr:        cfg.BindAddr,
+		})
+		if err != nil {
+			return err
+		}
+	default:
 		tr, err = h2.NewClientTransport(buildClientH2Config(cfg))
 		if err != nil {
 			return err
@@ -534,10 +654,14 @@ func runClient(ctx context.Context, args []string) error {
 	if !isLoopbackListenAddr(cfg.Socks5Listen) {
 		log.Printf("WARNING: socks5_listen %s is bound to a non-loopback address without authentication", cfg.Socks5Listen)
 	}
-	if cfg.IsXDrop() {
+	switch {
+	case cfg.IsXDrop():
 		log.Printf("xwall v2 client listening on %s (transport=xdrop backend=%s preset=%s pool=%d)",
 			cfg.Socks5Listen, cfg.XDrop.Backend, cfg.XDrop.Preset, cfg.PoolSize)
-	} else {
+	case cfg.IsXMine():
+		log.Printf("xwall v2 client listening on %s -> %s (transport=xmine proto=%d pool=%d)",
+			cfg.Socks5Listen, cfg.ServerAddr, cfg.XMine.ProtocolVersion, cfg.PoolSize)
+	default:
 		log.Printf("xwall v2 client listening on %s -> %s (mode=%s fp=%s pool=%d h2_streams=%d)",
 			cfg.Socks5Listen, cfg.ServerAddr, cfg.H2Mode, cfg.Fingerprint, cfg.PoolSize, cfg.H2Streams)
 	}

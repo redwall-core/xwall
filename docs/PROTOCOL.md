@@ -1,8 +1,8 @@
-# xwall v2.0.0 — Normative Protocol Specification
+# xwall v2.1.0 — Normative Protocol Specification
 
 [English](PROTOCOL.md) | [Русский](PROTOCOL.ru.md)
 
-This document is the normative wire and behavioral specification for **xwall v2.0.0**.
+This document is the normative wire and behavioral specification for **xwall v2.1.0**.
 
 ---
 
@@ -51,7 +51,7 @@ Primitives: `X25519` (static + ephemeral) + `ML-KEM-1024` (`1,568 B` EK/CT) + `2
    MLKEM_EK(1568) || PadLen(2 BE, P in 0..1024) || RandomPad(P) || AuthBox(32)
    ```
    - `CipherSuite`: `0x1301` (`AES-128-GCM`), `0x1302` (`AES-256-GCM`, default), `0x1303` (`ChaCha20-Poly1305`).
-   - `CarrierMode`: `0x01` (`h2-stream`), `0x02` (`h2-split` / `packet-up`), `0x03` (`memblob`), `0x04` (`blob-async` / XDrop).
+   - `CarrierMode`: `0x01` (`h2-stream`), `0x02` (`h2-split` / `packet-up`), `0x03` (`memblob`), `0x04` (`blob-async` / XDrop), `0x05` (`xmine` / Minecraft Java Edition TCP masquerade).
    - `SocketRole`: `0x00` (`Bidirectional`), `0x01` (`UplinkOnly`), `0x02` (`DownlinkOnly`).
 2. **`ServerResp` (`1,669..2,693 B`):**
    ```text
@@ -113,6 +113,12 @@ Primitives: `X25519` (static + ephemeral) + `ML-KEM-1024` (`1,568 B` EK/CT) + `2
 
 ## 4. Transport Modes
 
+### 4.0 HTTP/2 Client Wire Parity (`chromeH2Conn`) & RFC 9113 Hardening
+All HTTP/2 client modes (`stream`, `split`, `packet-up`) run over a custom `chromeH2Conn` multiplexer built directly on `golang.org/x/net/http2.Framer` + `hpack` over `uTLS` (`HelloChrome_155`, JA4 `t13d1517h2_8daaf6152771_cb7bf5808d99`, `OmitEmptyPsk: true`):
+- **Chrome 155 Preface & Flow-Control Cadence:** Emits exactly 4 initial `SETTINGS` (`1:65536; 2:0; 4:6291456; 6:262144` — omitting explicit `MAX_FRAME_SIZE`, relying on the RFC default `16,384 B`) followed by an initial connection `WINDOW_UPDATE = 15,663,105` (`15 MiB` total connection receive window) and half-window `WINDOW_UPDATE` replenishment (`3 MiB` stream / `7.5 MiB` connection, `~0.4 WU/MiB`).
+- **Zero Split-Tail TLS 1.3 Framing:** Caps HTTP/2 carrier batches to `16,370 B` (`stream`, 5 B gRPC prefix) or `16,371 B` (`split`/`packet-up`, 4 B length prefix), producing `16,375 B` HTTP/2 `DATA` payloads (`16,384 B` with 9 B frame header) that fit into a single `16,401 B` TLS 1.3 ciphertext record with zero split-tail records.
+- **Strict RFC 9113 Ingress Hardening:** Enforces `SetMaxReadFrameSize(16384)`, strict ingress flow-control accounting with a coalescing 16-KiB stream receive buffer (preventing small-frame memory amplification DoS), and rejects `PUSH_PROMISE`, frames on idle streams, malformed response headers, `101 Switching Protocols`, non-3-digit `:status`, and mismatched `Content-Length`.
+
 ### 4.1 `stream` (HTTP/2 Full-Duplex gRPC Framing)
 Single full-duplex HTTP/2 `POST <path>` with `Content-Type: application/grpc`, `TE: trailers`, and 5-byte gRPC prefix (`0x00 || uint32_be(len)`). Supports Nginx `grpc_pass` over `unix:/dev/shm/xwall.sock` (`h2c`) or standalone TLS 1.3.
 
@@ -121,7 +127,7 @@ Order-independent `GET <path>` (downlink) + streaming `POST <split_path>` (uplin
 
 ### 4.3 `packet-up` (Buffering-CDN / WAF Finite-POST Mode)
 - Downlink: long-lived `GET <path>` stream with `BufferedDownlink: true` and adaptive ACK-gated `FlushPad` (`SealEnvelopeFlushPad`) to push trailing interactive replies past buffering CDN/proxy response buffers without altering the v2 wire format, plus clean shutdown avoiding spurious `upstream prematurely closed` reverse-proxy logs.
-- Uplink: finite chunked `POST <split_path>` requests (`max_each_post_bytes` default `256 KiB`, `packet_up_concurrency` default `2`), each receiving **`204 No Content`** after server ingestion.
+- Uplink: finite chunked `POST <split_path>` requests (`max_each_post_bytes` default `256 KiB`, `packet_up_concurrency` default `2`), each receiving **`204 No Content`** after server ingestion. `chromeH2Conn` fast-completes `204` responses without waiting for body reads and enforces `WaitStreamSlot` against peer `MAX_CONCURRENT_STREAMS`.
 - Server reorder buffer: bounded `8..16 MiB` sequence reorder queue per uplink.
 - Client resilience: per-chunk `packetUpPostTimeout = 6 s` with `forceCloseConn` on timeout, automatic retry on transient `5xx`, `429` (honoring `Retry-After <= 1 s`), and `408` (up to 3 attempts), and clean `GOAWAY` connection rollover without dropping the logical link.
 - Active-probe hardening: uniform decoy/`404` responses without body-length or timing oracles (including on incomplete `POST` bodies).
@@ -142,6 +148,30 @@ Order-independent `GET <path>` (downlink) + streaming `POST <split_path>` (uplin
   - **Echelon 1:** Server-side batched `DeleteObjects` with mandatory `Content-MD5` header cleans consumed `c2s` and lagged `s2c` segments, backed by a bounded `flushDeletes` retry queue (`maxDeletePending = 4096`, `maxDeleteRetries = 6`).
   - **Echelon 2:** Operator-configured 1-day S3 Bucket Lifecycle Rule.
   - **Transport Hardening & Rate Control:** Both `S3Backend` and `GDriveBackend` disable automatic HTTP redirects (`CheckRedirect` returns `http.ErrUseLastResponse`); `S3Backend.Put` retries transient failures up to 3 attempts; optional token-bucket `max_rate_mbps` (`0..1000`) caps outbound `PUT` bandwidth and auto-clamps `segment_bytes` to match the configured rate.
+
+### 4.5 `XMINE` (Minecraft Java Edition Online Mode TCP Masquerade, `CarrierMode = 0x05`)
+- **Wire Primitives (Minecraft Java `1.20.5–26.3`, `protocol_version >= 766`, default `777` / `26.3`, verified against vanilla `1.21.11` / `774`):**
+  - `VarInt`: signed 32-bit LEB128 without ZigZag, strictly `1..5` bytes for payload fields; packet framing lengths strictly follow Netty's `VarInt21FrameDecoder` (`1..3` bytes, 21 bits max, rejecting 4–5 byte overlong frame lengths).
+  - `String`: `VarInt(byteLen) || UTF-8 bytes` with strict pre-auth read cap (`maxPreAuthPacket = 4,096 B`).
+  - Pre-encryption packet frame: `VarInt21(packetLen) || VarInt(packetID) || Payload`.
+  - **Legacy Ping (`0xFE`):** Distinguishes bare `0xFE` (short 1.4/1.5 format), `0xFE 0x01` (full 1.6 format), and `0xFE 0x01 0xFA` (`MC|PingHost` plugin message with vanilla read-timeout parity, silently ignoring malformed payloads), or forwards to `fallback_addr`.
+- **State 1 — `Handshake (0x00)` → `Status (nextState = 1)` & `Transfer (nextState = 3)`:**
+  - Client sends `Handshake (0x00)`: `VarInt(protocolVersion) || String(serverAddress) || Uint16BE(serverPort) || VarInt(nextState)`.
+  - If `nextState == 3` (Transfer, `1.20.5+`), the server replies with plaintext `Login Disconnect (0x00)` (`{"translate":"multiplayer.disconnect.transfers_disabled"}`) and closes cleanly.
+  - If `fallback_addr` is configured, the server dials `fallback_addr` (`5 s` timeout), replays the raw `Handshake` bytes, and runs a bidirectional relay with separate idle timeouts: **`10 s`** for status/initial response and **`60 s`** bidirectional `Play` idle timeout for AFK Minecraft players.
+  - Without `fallback_addr`, the built-in SLP decoy accepts either `Status Request (0x00)` (followed by optional `Ping Request (0x01)`) or a direct `Ping Request (0x01)` without `Status Request`. `Status Response (0x00)` emits exact vanilla key order (`description`, `players`, `version`, `enforcesSecureChat` via `*bool` `enforces_secure_chat` defaulting to `true`, optional `favicon`), plain-string `description` for plain MOTD, omitted `sample` when empty, explicit `max_players: 0` support, and honest `online: 0` by default (or smooth online count with valid UUIDv4 `sample` entries when `fake_online_players: true`).
+- **State 2 — `Login (nextState = 2)` & `O(1)` Covert Pre-Auth Gate:**
+  - Client sends vanilla `Handshake (nextState = 2)` + `Login Start (0x00)` (`Name`: `1..16` printable ASCII `[0x21..0x7E]`, `UUID`: deterministic RFC 4122 UUIDv4 via `HKDF-SHA256(PSK, username, "xmine-uuid-v4")`, strictly 16 bytes for `proto >= 764` with no trailing bytes). Malformed `Login Start` or unexpected login packets emit byte-exact vanilla `Login Disconnect (0x00)` messages (`DecoderException`, `found N bytes extra`, `IllegalStateException: Protocol error`). On protocol version mismatch (when no `fallback_addr` is set), the server immediately responds with plaintext `Login Disconnect (0x00)` (`{"translate":"multiplayer.disconnect.incompatible","with":["<version_name>"]}`).
+  - Server sends `Encryption Request (0x01)` with empty `ServerID`, its in-memory 1024-bit RSA SPKI public key (`pubKeyDER`, `162 B`), a fresh 4-byte `verify_token`, and `Bool(true)` (`should_authenticate`, when `protocolVersion >= 766`).
+  - Client extracts modulus `N` (`128 B`) from `pubKeyDER`, derives `gateKey = HKDF-SHA256(PSK, nil, "xmine-gate-key-v1", 32)` and `userID = SHA384("xwall-uid" || PSK)[:8]`. Via full 128-byte rejection sampling (`0 < Field1 < N` and `0 < Field2 < N`, preserving uniform `Field2[0] == N[0]` tail density), it computes `mask = HKDF-SHA256(serverPubKey, pubKeyDER || verify_token || Field1, "xmine-uid-mask-v1", 8)`, `maskedUID = userID XOR mask`, `tag = HMAC-SHA256(gateKey, "xmine-gate-v1" || pubKeyDER || verify_token || Field1 || maskedUID)`, and `Field2 = tag(32 B) || maskedUID(8 B) || rand_pad(88 B)`, sending `Encryption Response (0x01)`.
+  - Server enforces per-IP pre-gate rate limiting (default `100/s`, burst `200`) and a short replay cache on `Field1[:16]`, then unmasks `candidateUID = Field2[32:40] XOR mask`, performs a single `O(1)` map lookup under a short `RLock` (never holding locks during crypto), and computes exactly 1 HMAC (or 1 dummy HMAC on miss).
+  - **Non-matching client (real Minecraft client / active probe):** Server unconditionally performs both RSA-1024 PKCS#1 v1.5 decryptions (`Field1` and `Field2`, eliminating 1-vs-2 RSA timing oracles). On valid `shared_secret` (`16 B`) and `verify_token`, it enables standard Mojang **`AES-128-CFB8`** (`key = IV = shared_secret`) and either bridges to `fallback_addr` (`60 s` bidirectional `Play` idle timeout) or waits a realistic `120..260 ms` Mojang sessionserver delay before sending encrypted `Login Disconnect (0x00)` (`kick_message`, default `{"translate":"multiplayer.disconnect.unverified_username"}`).
+- **Server-First Post-Gate Prologue, `AES-128-CTR` & Framing:**
+  - Authenticated `xwall` connections immediately switch both directions to `AES-128-CTR` keyed by `HKDF-SHA256(PSK, salt = verify_token || Field1 || Field2[:32], info = "xmine-ctr-v1", len=64)` → `c2s_key(16) || c2s_iv(16) || s2c_key(16) || s2c_iv(16)`.
+  - **Server-First Prologue & Fail-Fast Auth:** Immediately after switching to `AES-128-CTR`, the server sends a compact encrypted `s2c` prologue (`"XMP\x01" || uint16BE(padLen) || randPad(96..288 B)`, total `102..294 B`). The client waits for this prologue (`5 s` timeout); a clean EOF or invalid header (e.g. vanilla `AES-CFB8` kick) immediately returns `carrier.ErrPermanent` + `carrier.ErrAuthRejected` for `< 200 ms` fail-fast on wrong PSK or deleted users.
+  - **Chunked PQ `ClientInit`:** After receiving the server prologue, the client transmits its first framed batch (PQ `ClientInit`) in `320..640 B` TCP writes spaced by `2..8 ms`, avoiding a monolithic multi-KiB client-first burst. Subsequent messages use `uint32BE(len) || payload` (`len <= 256 KiB`) with pooled zero-copy writes (`pool_size` defaults to `1`).
+  - **Upload Cap Scope (`max_upload_mbps`):** Optional `max_upload_mbps` (`0` = unlimited, or `0.5..1000`, `128 KiB` burst) enforces a shared transport-wide client `SendBatch` cap (bypassing control/close and waking immediately on `BeginClose`) and a **server-side per-session aggregate Lane-2 bulk TCP cap** inside `internal/mux` (after decryption/demux, so Lane-0 control/close and Lane-1 UDP completely bypass it). Non-bulk TCP streams (`<= 4 KiB` cumulative read) with small reads (`< 512 B`) can bypass bulk debt via `tryInteractive` (`16 KiB` interactive burst, still debited from the main session bucket), streams exceeding `4 KiB` escalate to bulk pacing, and unserved pacer debt carries over cleanly across stream read deadlines.
+  - Optional `proxy_protocol: true` (paired with `trust_proxy_headers: true` or trusted local peers) parses `PROXY v1/v2` headers for per-IP rate limiting behind `nginx stream{}`. Client endpoints without an explicit port resolve DNS `_minecraft._tcp.<host>` SRV records (rejecting loopback/private SRV targets unless `allow_private_targets` is enabled) before falling back to port `25565`.
 
 ---
 
@@ -165,10 +195,15 @@ When `caps.AsyncStorage == true`:
 - **Fail-Fast Permanent Errors & SessionClose Propagation:** `Session.Start()` fails fast on non-retryable carrier errors (`carrier.ErrPermanent` such as `tls_cert_sha256` pin mismatch and `carrier.ErrAuthRejected` such as HTTP `404` gate rejection). Server-initiated `KickUser` / `DELETE /api/v1/users/{name}` propagates `EnvelopeFlagSessionClose` to immediately close the client `mux.Session` and tear down local proxied TCP sockets.
 - **Closed-Session & UDP-Flow Tombstones (`closedSessions` / `closedUDPFlows`) & Flow Cap:** `closedSessions` prevents zombie re-attachment of in-flight links after `Session.Close`, `reaper` eviction, or Control API `KickUser`; `closedUDPFlows` (`30 s` TTL, capped at `4096`) prevents late UDP datagrams from resurrecting closed flows. Simultaneous FullCone UDP flows are hard-capped at **`MaxUDPFlowsPerSession = 128`** per session to bound socket and memory consumption.
 - **Pre-KEM Session Quota Gate (`SetUserQuotaChecker`):** Enforces per-user active session limits before ML-KEM-1024 decapsulation so over-quota floods cannot exhaust CPU.
-- **Singleflight Session Init:** Serializes cold session startup in `xwallclient` with transport-specific dial timeouts: `15 s` for `h2` and `45 s` for `xdrop`.
+- **Singleflight Session Init:** Serializes cold session startup in `xwallclient` with transport-specific dial timeouts: `15 s` for `h2` / `xmine` and `45 s` for `xdrop`.
 - **IPv4-Mapped IPv6 Policy (Unconditional) & SSRF Policy (`allow_private_targets: false`):** IPv4-mapped IPv6 addresses (`::ffff:0:0:0/96`) are **unconditionally rejected** across all local ingress interfaces (`SOCKS5 TCP`, `SOCKS5 UDP`, and `HTTP CONNECT`), wire address codecs, and server outbound resolvers — regardless of `allow_private_targets`. When `allow_private_targets: false`, outbound dialing additionally blocks loopback, RFC1918, link-local/metadata (`168.63.129.16/32`), CGNAT, benchmark, `0.0.0.0/8`, `240.0.0.0/4`, `decoy_url` hosts, and extended non-global IPv6 prefixes across both TCP and UDP outbound paths (and custom dialers via `wrapSafeCustomDial`).
 
 ### 5.4 Lock Hierarchy
 Strict lock order (never inverted):
 `ServerRegistry.mu -> Session.mu -> Stream.mu -> schedQueue.mu`
 Leaf locks (never acquire another lock while held): `Session.retxMu`, `linkConn.rttMu`, `UDPFlow.rxMu`.
+
+### 5.5 Share URI, CLI & Control API
+- **Canonical `xwall://` URI (`config.ParseURI` / `xwallclient.ValidateURI`):** Supports both HTTP/2 modes (`stream`, `split`, `packet-up`) and `XMINE` (`xwall://<psk>@<host>:<port>?mode=xmine&pbk=<b64url>[&mc_ver=777&mc_host=<host>&mc_user=<name>&ul_mbps=<n>&pool=1&idle=120s&cipher=aes-256-gcm]#<name>`). Literal IPv6 hosts MUST be bracketed (`[ipv6]:port`); bare IPv6 authorities and control characters in `#fragment` (`> 128` runes or C0/C1/DEL) are rejected with `ErrInvalidURI`.
+- **CLI Utilities:** `xwall check -c <config.json> [-type auto|server|client]` validates server/client configs offline without opening sockets; `xwall ctl -c <server.json> <status|users|useradd <name> [-psk <base64url>]|userdel <name>|kick <name>>` reads `api_listen`/`api_token` from `server.json` and manages the loopback Control API with HTTP redirects explicitly disabled (`CheckRedirect` returns `http.ErrUseLastResponse`) so Bearer tokens cannot leak across redirects.
+- **Runtime-Only Control API Mutations:** `POST /api/v1/users` and `DELETE /api/v1/users/{name}` apply immediately in memory and explicitly return `"persistent": false` to remind operators to update `server.json` (or reload via `SIGHUP`) for persistence across restarts.

@@ -196,7 +196,7 @@ func TestH2PacketUpHTTP11ReverseProxyNoDataAfterEndStream(t *testing.T) {
 	defer crypto.ReleaseEnvelopeBuf(envBuf)
 	for off := 0; off < len(src); off += 16000 {
 		end := min(off+16000, len(src))
-		sealed, serr := crypto.SealEnvelope(cliSealer, src[off:end], false, crypto.DefaultMaxBatchBytes, envBuf[:])
+		sealed, serr := crypto.SealEnvelope(cliSealer, src[off:end], false, lnk.Capabilities().MaxBatchBytes, envBuf[:])
 		if serr != nil {
 			t.Fatal(serr)
 		}
@@ -939,7 +939,7 @@ func TestH2PacketUpUpConnGOAWAYRolloverKeepsLinkAlive(t *testing.T) {
 	defer crypto.ReleaseEnvelopeBuf(envBuf)
 	for off := 0; off < len(src); off += 16000 {
 		end := min(off+16000, len(src))
-		sealed, serr := crypto.SealEnvelope(cliSealer, src[off:end], false, crypto.DefaultMaxBatchBytes, envBuf[:])
+		sealed, serr := crypto.SealEnvelope(cliSealer, src[off:end], false, lnk.Capabilities().MaxBatchBytes, envBuf[:])
 		if serr != nil {
 			t.Fatal(serr)
 		}
@@ -1244,7 +1244,7 @@ func TestH2PacketUpConcurrency2CoalescesUnder60msRTT(t *testing.T) {
 		if end > totalBytes {
 			end = totalBytes
 		}
-		env, serr := crypto.SealEnvelope(cliSealer, src[off:end], false, 0, dst)
+		env, serr := crypto.SealEnvelope(cliSealer, src[off:end], false, lnk.Capabilities().MaxBatchBytes, dst)
 		if serr != nil {
 			t.Fatalf("SealEnvelope: %v", serr)
 		}

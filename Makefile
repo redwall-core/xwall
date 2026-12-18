@@ -23,7 +23,7 @@ PLATFORMS   := linux/amd64 linux/arm64 windows/amd64 windows/arm64 darwin/amd64 
 # Test selection shared by test/race targets.
 TEST_PKGS   := ./internal/... ./cmd/... ./pkg/... ./tests
 
-.PHONY: all build test race bench lint cross clean tidy vet help
+.PHONY: all build test race bench lint vulncheck cross clean tidy vet help
 
 all: build
 
@@ -52,6 +52,11 @@ vet:
 lint:
 	@command -v golangci-lint >/dev/null 2>&1 || { echo "golangci-lint not installed; see https://golangci-lint.run/welcome/install/"; exit 1; }
 	golangci-lint run ./...
+
+## vulncheck: scan stdlib and dependencies for known CVEs
+vulncheck:
+	@command -v govulncheck >/dev/null 2>&1 || { echo "govulncheck not installed; run: go install golang.org/x/vuln/cmd/govulncheck@latest"; exit 1; }
+	govulncheck ./...
 
 ## tidy: normalize go.mod/go.sum
 tidy:

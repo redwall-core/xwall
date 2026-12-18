@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"net/netip"
 	"net/url"
@@ -15,8 +16,11 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/redwall-core/xwall/v2/internal/carrier/xdrop"
+	"github.com/redwall-core/xwall/v2/internal/carrier/xmine"
 	"github.com/redwall-core/xwall/v2/internal/crypto"
 )
 
@@ -24,6 +28,18 @@ import (
 const (
 	// DefaultPoolSize is the default logical carrier link pool size per direction.
 	DefaultPoolSize = 2
+	// DefaultXMinePoolSize is the default link pool size for XMINE (1 gaming socket).
+	DefaultXMinePoolSize = 1
+	// DefaultXMineProtocolVersion is the default Minecraft Java Edition protocol version (26.3).
+	DefaultXMineProtocolVersion = 777
+	// MinXMineProtocolVersion is the minimum supported Minecraft Java protocol version (1.20.5).
+	MinXMineProtocolVersion = 766
+	// MaxXMineProtocolVersion is the upper bound for Minecraft Java protocol version values.
+	MaxXMineProtocolVersion = 100000
+	// MinXMineUploadMbps is the minimum non-zero upload rate cap in Mbps.
+	MinXMineUploadMbps = 0.5
+	// MaxXMineUploadMbps is the maximum upload rate cap in Mbps.
+	MaxXMineUploadMbps = 1000.0
 	// MaxPoolSize is the maximum allowed physical carrier link pool size per direction.
 	MaxPoolSize = 16
 	// DefaultH2Streams is the default number of concurrent HTTP/2 streams on one TLS connection.
@@ -335,6 +351,217 @@ func (x *XDropConfig) Validate() error {
 	return nil
 }
 
+// XMineServerConfig defines the JSON configuration for the XMINE Minecraft Java
+// Edition TCP masquerade server carrier (transport: "xmine").
+type XMineServerConfig struct {
+	ProtocolVersion    int     `json:"protocol_version,omitempty"`
+	VersionName        string  `json:"version_name,omitempty"`
+	MOTD               string  `json:"motd,omitempty"`
+	MaxPlayers         *int    `json:"max_players,omitempty"`
+	FakeOnlinePlayers  bool    `json:"fake_online_players,omitempty"`
+	EnforcesSecureChat *bool   `json:"enforces_secure_chat,omitempty"`
+	FaviconPath        string  `json:"favicon_path,omitempty"`
+	KickMessage        string  `json:"kick_message,omitempty"`
+	FallbackAddr       string  `json:"fallback_addr,omitempty"`
+	MaxUploadMbps      float64 `json:"max_upload_mbps,omitempty"`
+	ProxyProtocol      bool    `json:"proxy_protocol,omitempty"`
+
+	explicitZeroProtocol bool
+}
+
+// EffectiveMaxPlayers returns the configured max_players value, or
+// xmine.DefaultMaxPlayers (20) when omitted. An explicit 0 is preserved.
+func (x *XMineServerConfig) EffectiveMaxPlayers() int {
+	if x == nil || x.MaxPlayers == nil {
+		return xmine.DefaultMaxPlayers
+	}
+	return *x.MaxPlayers
+}
+
+// EffectiveEnforcesSecureChat returns the configured enforces_secure_chat
+// value, or true when omitted (matching vanilla online-mode servers).
+func (x *XMineServerConfig) EffectiveEnforcesSecureChat() bool {
+	if x == nil || x.EnforcesSecureChat == nil {
+		return true
+	}
+	return *x.EnforcesSecureChat
+}
+
+// UnmarshalJSON decodes XMineServerConfig while recording whether
+// protocol_version was explicitly set to 0 so Validate rejects it.
+func (x *XMineServerConfig) UnmarshalJSON(data []byte) error {
+	type alias XMineServerConfig
+	var raw struct {
+		*alias
+		RawProto *int `json:"protocol_version"`
+	}
+	raw.alias = (*alias)(x)
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	if raw.RawProto != nil {
+		if *raw.RawProto == 0 {
+			x.explicitZeroProtocol = true
+		}
+		x.ProtocolVersion = *raw.RawProto
+	}
+	return nil
+}
+
+// Validate applies defaults and validates all fields of XMineServerConfig.
+func (x *XMineServerConfig) Validate() error {
+	if x.explicitZeroProtocol {
+		return fmt.Errorf("%w: xmine.protocol_version 0 must be in [%d, %d]", ErrInvalidConfig, MinXMineProtocolVersion, MaxXMineProtocolVersion)
+	}
+	if x.ProtocolVersion == 0 {
+		x.ProtocolVersion = DefaultXMineProtocolVersion
+	} else if x.ProtocolVersion < MinXMineProtocolVersion || x.ProtocolVersion > MaxXMineProtocolVersion {
+		return fmt.Errorf("%w: xmine.protocol_version %d must be in [%d, %d]", ErrInvalidConfig, x.ProtocolVersion, MinXMineProtocolVersion, MaxXMineProtocolVersion)
+	}
+	if x.VersionName == "" {
+		x.VersionName = xmine.DefaultVersionName
+	} else if len(x.VersionName) > 64 || !utf8.ValidString(x.VersionName) || containsControlChars(x.VersionName) {
+		return fmt.Errorf("%w: invalid xmine.version_name %q", ErrInvalidConfig, x.VersionName)
+	}
+	if x.MOTD == "" {
+		x.MOTD = xmine.DefaultMOTD
+	} else if len(x.MOTD) > 512 || !utf8.ValidString(x.MOTD) || containsControlCharsExceptLF(x.MOTD) {
+		return fmt.Errorf("%w: invalid xmine.motd", ErrInvalidConfig)
+	}
+	if x.MaxPlayers == nil {
+		def := xmine.DefaultMaxPlayers
+		x.MaxPlayers = &def
+	} else if *x.MaxPlayers < 0 || *x.MaxPlayers > 100000 {
+		return fmt.Errorf("%w: xmine.max_players %d must be in [0, 100000]", ErrInvalidConfig, *x.MaxPlayers)
+	}
+	if x.KickMessage == "" {
+		x.KickMessage = xmine.DefaultKickMessage
+	} else if !utf8.ValidString(x.KickMessage) || !json.Valid([]byte(x.KickMessage)) {
+		return fmt.Errorf("%w: xmine.kick_message must be valid UTF-8 JSON", ErrInvalidConfig)
+	}
+	if x.FallbackAddr != "" {
+		if err := validateHostPort("xmine.fallback_addr", x.FallbackAddr, true); err != nil {
+			return err
+		}
+	}
+	if err := validateXMineUploadMbps("xmine.max_upload_mbps", x.MaxUploadMbps); err != nil {
+		return err
+	}
+	return nil
+}
+
+// XMineClientConfig defines the JSON configuration for the XMINE Minecraft Java
+// Edition TCP masquerade client carrier (transport: "xmine").
+type XMineClientConfig struct {
+	ProtocolVersion int     `json:"protocol_version,omitempty"`
+	ServerAddress   string  `json:"server_address,omitempty"`
+	Username        string  `json:"username,omitempty"`
+	MaxUploadMbps   float64 `json:"max_upload_mbps,omitempty"`
+
+	explicitZeroProtocol bool
+}
+
+// UnmarshalJSON decodes XMineClientConfig while recording whether
+// protocol_version was explicitly set to 0 so Validate rejects it.
+func (x *XMineClientConfig) UnmarshalJSON(data []byte) error {
+	type alias XMineClientConfig
+	var raw struct {
+		*alias
+		RawProto *int `json:"protocol_version"`
+	}
+	raw.alias = (*alias)(x)
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	if raw.RawProto != nil {
+		if *raw.RawProto == 0 {
+			x.explicitZeroProtocol = true
+		}
+		x.ProtocolVersion = *raw.RawProto
+	}
+	return nil
+}
+
+// Validate applies defaults and validates all fields of XMineClientConfig.
+func (x *XMineClientConfig) Validate() error {
+	if x.explicitZeroProtocol {
+		return fmt.Errorf("%w: xmine.protocol_version 0 must be in [%d, %d]", ErrInvalidConfig, MinXMineProtocolVersion, MaxXMineProtocolVersion)
+	}
+	if x.ProtocolVersion == 0 {
+		x.ProtocolVersion = DefaultXMineProtocolVersion
+	} else if x.ProtocolVersion < MinXMineProtocolVersion || x.ProtocolVersion > MaxXMineProtocolVersion {
+		return fmt.Errorf("%w: xmine.protocol_version %d must be in [%d, %d]", ErrInvalidConfig, x.ProtocolVersion, MinXMineProtocolVersion, MaxXMineProtocolVersion)
+	}
+	if x.ServerAddress != "" {
+		if err := ValidateXMineServerAddress(x.ServerAddress); err != nil {
+			return err
+		}
+	}
+	if x.Username != "" {
+		if err := ValidateXMineUsername(x.Username); err != nil {
+			return err
+		}
+	}
+	if err := validateXMineUploadMbps("xmine.max_upload_mbps", x.MaxUploadMbps); err != nil {
+		return err
+	}
+	return nil
+}
+
+// ValidateXMineUsername validates a Minecraft Java player name: 3..16 ASCII [A-Za-z0-9_].
+func ValidateXMineUsername(name string) error {
+	if len(name) < 3 || len(name) > 16 {
+		return fmt.Errorf("%w: xmine username length %d must be in [3, 16]", ErrInvalidConfig, len(name))
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+		if !ok {
+			return fmt.Errorf("%w: invalid character %q in xmine username", ErrInvalidConfig, c)
+		}
+	}
+	return nil
+}
+
+// ValidateXMineServerAddress validates the hostname placed in the Minecraft Handshake packet.
+func ValidateXMineServerAddress(host string) error {
+	if len(host) == 0 || len(host) > 255 || !utf8.ValidString(host) || strings.TrimSpace(host) != host || strings.ContainsAny(host, " \t\r\n/\\") || containsControlChars(host) {
+		return fmt.Errorf("%w: invalid xmine server_address %q", ErrInvalidConfig, host)
+	}
+	return nil
+}
+
+func validateXMineUploadMbps(field string, v float64) error {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return fmt.Errorf("%w: %s must be finite", ErrInvalidConfig, field)
+	}
+	if v == 0 {
+		return nil
+	}
+	if v < MinXMineUploadMbps || v > MaxXMineUploadMbps {
+		return fmt.Errorf("%w: %s %v must be 0 or in [%v, %v]", ErrInvalidConfig, field, v, MinXMineUploadMbps, MaxXMineUploadMbps)
+	}
+	return nil
+}
+
+func containsControlChars(s string) bool {
+	for _, r := range s {
+		if unicode.IsControl(r) {
+			return true
+		}
+	}
+	return false
+}
+
+func containsControlCharsExceptLF(s string) bool {
+	for _, r := range s {
+		if unicode.IsControl(r) && r != '\n' {
+			return true
+		}
+	}
+	return false
+}
+
 // UserConfig defines a named user credential in ServerConfig.
 type UserConfig struct {
 	// Name is the unique human-readable identifier for this user.
@@ -350,10 +577,13 @@ type ServerConfig struct {
 	Listen string `json:"listen"`
 	// Transport selects the server carrier mode: "h2c" (default, behind
 	// Nginx/Caddy/reverse proxy), "tls" (standalone TLS 1.3 + HTTP/2 server),
-	// or "xdrop" (asynchronous cloud object-storage carrier).
+	// "xdrop" (asynchronous cloud object-storage carrier), or "xmine"
+	// (Minecraft Java Edition TCP masquerade carrier).
 	Transport string `json:"transport,omitempty"`
 	// XDrop configures the XDrop cloud storage carrier when Transport == "xdrop".
 	XDrop *XDropConfig `json:"xdrop,omitempty"`
+	// XMine configures the XMINE Minecraft masquerade carrier when Transport == "xmine".
+	XMine *XMineServerConfig `json:"xmine,omitempty"`
 	// Path is the required secret HTTP/2 path (e.g. "/a9f3k2_tun").
 	Path string `json:"path"`
 	// SplitPath optionally overrides Path for split-mode GET/POST uplink separation.
@@ -434,10 +664,12 @@ type ClientConfig struct {
 	// AllowInsecureBind permits binding Socks5Listen to a non-loopback address
 	// without SOCKS5/HTTP authentication (disabled by default).
 	AllowInsecureBind bool `json:"allow_insecure_bind,omitempty"`
-	// Transport selects the client carrier mode: "h2" (default) or "xdrop".
+	// Transport selects the client carrier mode: "h2" (default), "xdrop", or "xmine".
 	Transport string `json:"transport,omitempty"`
 	// XDrop configures the XDrop cloud storage carrier when Transport == "xdrop".
 	XDrop *XDropConfig `json:"xdrop,omitempty"`
+	// XMine configures the XMINE Minecraft masquerade carrier when Transport == "xmine".
+	XMine *XMineClientConfig `json:"xmine,omitempty"`
 	// ServerAddr is the primary server host:port endpoint.
 	ServerAddr string `json:"server_addr"`
 	// DownlinkAddr is the optional separate server host:port for downlink
@@ -477,7 +709,7 @@ type ClientConfig struct {
 	// "chacha20-poly1305", or "aes-128-gcm"; default "aes-256-gcm").
 	Cipher string `json:"cipher,omitempty"`
 	// PoolSize is the number of pooled links per direction; zero selects
-	// DefaultPoolSize (2).
+	// DefaultPoolSize (2) for h2, or DefaultXMinePoolSize (1) for xdrop and xmine.
 	PoolSize int `json:"pool_size,omitempty"`
 	// BindAddr optionally binds client outbound sockets to a local IP address.
 	BindAddr string `json:"bind_addr,omitempty"`
@@ -519,10 +751,18 @@ func (c *ClientConfig) IsXDrop() bool {
 	return c.Transport == "xdrop"
 }
 
+// IsXMine reports whether the client uses the XMINE Minecraft masquerade carrier.
+func (c *ClientConfig) IsXMine() bool {
+	return c.Transport == "xmine"
+}
+
 // CarrierMode returns the normative v2 wire CarrierMode matching Transport/H2Mode.
 func (c *ClientConfig) CarrierMode() crypto.CarrierMode {
 	if c.IsXDrop() {
 		return crypto.CarrierBlobAsync
+	}
+	if c.IsXMine() {
+		return crypto.CarrierXMine
 	}
 	if c.IsSplitMode() || c.IsPacketUpMode() {
 		return crypto.CarrierH2Split
@@ -581,6 +821,9 @@ func (c *ServerConfig) Validate() error {
 		if c.XDrop != nil {
 			return fmt.Errorf("%w: xdrop block requires transport \"xdrop\"", ErrInvalidConfig)
 		}
+		if c.XMine != nil {
+			return fmt.Errorf("%w: xmine block requires transport \"xmine\"", ErrInvalidConfig)
+		}
 	case "tls":
 		if err := validateServerListen(c.Listen); err != nil {
 			return err
@@ -594,15 +837,43 @@ func (c *ServerConfig) Validate() error {
 		if c.XDrop != nil {
 			return fmt.Errorf("%w: xdrop block requires transport \"xdrop\"", ErrInvalidConfig)
 		}
+		if c.XMine != nil {
+			return fmt.Errorf("%w: xmine block requires transport \"xmine\"", ErrInvalidConfig)
+		}
 	case "xdrop":
+		if c.XMine != nil {
+			return fmt.Errorf("%w: xmine block requires transport \"xmine\"", ErrInvalidConfig)
+		}
 		if err := c.XDrop.Validate(); err != nil {
 			return err
 		}
+	case "xmine":
+		if err := validateServerListen(c.Listen); err != nil {
+			return err
+		}
+		if strings.HasPrefix(c.Listen, "unix:") {
+			return fmt.Errorf("%w: transport \"xmine\" cannot listen on unix socket %q", ErrInvalidConfig, c.Listen)
+		}
+		if c.TLSCert != "" || c.TLSKey != "" {
+			return fmt.Errorf("%w: tls_cert and tls_key are not used with transport \"xmine\"", ErrInvalidConfig)
+		}
+		if c.Path != "" || c.SplitPath != "" {
+			return fmt.Errorf("%w: path and split_path are not used with transport \"xmine\"", ErrInvalidConfig)
+		}
+		if c.XDrop != nil {
+			return fmt.Errorf("%w: xdrop block requires transport \"xdrop\"", ErrInvalidConfig)
+		}
+		if c.XMine == nil {
+			c.XMine = &XMineServerConfig{}
+		}
+		if err := c.XMine.Validate(); err != nil {
+			return err
+		}
 	default:
-		return fmt.Errorf("%w: invalid transport %q, want h2c, tls, or xdrop", ErrInvalidConfig, c.Transport)
+		return fmt.Errorf("%w: invalid transport %q, want h2c, tls, xdrop, or xmine", ErrInvalidConfig, c.Transport)
 	}
 
-	if c.Transport != "xdrop" {
+	if c.Transport == "h2c" || c.Transport == "tls" {
 		if err := validateHTTPPath("path", c.Path); err != nil {
 			return err
 		}
@@ -769,12 +1040,35 @@ func (c *ClientConfig) Validate() error {
 		if c.XDrop != nil {
 			return fmt.Errorf("%w: xdrop block requires transport \"xdrop\"", ErrInvalidConfig)
 		}
+		if c.XMine != nil {
+			return fmt.Errorf("%w: xmine block requires transport \"xmine\"", ErrInvalidConfig)
+		}
 	case "xdrop":
+		if c.XMine != nil {
+			return fmt.Errorf("%w: xmine block requires transport \"xmine\"", ErrInvalidConfig)
+		}
 		if err := c.XDrop.Validate(); err != nil {
 			return err
 		}
+	case "xmine":
+		if c.XDrop != nil {
+			return fmt.Errorf("%w: xdrop block requires transport \"xdrop\"", ErrInvalidConfig)
+		}
+		if c.XMine == nil {
+			c.XMine = &XMineClientConfig{}
+		}
+		if err := c.XMine.Validate(); err != nil {
+			return err
+		}
+		if err := validateXMineServerAddr(c.ServerAddr); err != nil {
+			return err
+		}
+		if c.Path != "" || c.SplitPath != "" || c.SNI != "" || c.Fingerprint != "" || c.DownlinkAddr != "" || c.DownlinkSNI != "" || c.TLSCertSHA256 != "" || c.DownlinkTLSCertSHA256 != "" ||
+			c.H2Mode != "" || c.H2Streams != 0 || c.MaxEachPostBytes != 0 || c.PacketUpConcurrency != 0 {
+			return fmt.Errorf("%w: HTTP/2 fields (path, split_path, sni, fp, h2_mode, h2_streams, max_each_post_bytes, packet_up_concurrency, downlink_addr, tls_cert_sha256) are not allowed with transport \"xmine\"", ErrInvalidConfig)
+		}
 	default:
-		return fmt.Errorf("%w: invalid transport %q, want h2 or xdrop", ErrInvalidConfig, c.Transport)
+		return fmt.Errorf("%w: invalid transport %q, want h2, xdrop, or xmine", ErrInvalidConfig, c.Transport)
 	}
 
 	if c.BindAddr != "" {
@@ -783,7 +1077,7 @@ func (c *ClientConfig) Validate() error {
 		}
 	}
 
-	if !c.IsXDrop() {
+	if c.Transport == "h2" {
 		if err := validateHostPort("server_addr", c.ServerAddr, true); err != nil {
 			return err
 		}
@@ -904,8 +1198,8 @@ func (c *ClientConfig) Validate() error {
 	c.CipherSuite = suite
 
 	if c.PoolSize == 0 {
-		if c.IsXDrop() {
-			c.PoolSize = 1
+		if c.IsXDrop() || c.IsXMine() {
+			c.PoolSize = DefaultXMinePoolSize
 		} else {
 			c.PoolSize = DefaultPoolSize
 		}
@@ -1088,11 +1382,40 @@ func normalizedAddrPort(addr string) netip.AddrPort {
 	return netip.AddrPortFrom(ip.Unmap(), uint16(port))
 }
 
+// validateXMineServerAddr accepts either "host:port" (with port in [1, 65535])
+// or a bare hostname/IP (for DNS SRV _minecraft._tcp.<host> lookup / default :25565).
+func validateXMineServerAddr(addr string) error {
+	addr = strings.TrimSpace(addr)
+	if addr == "" {
+		return fmt.Errorf("%w: server_addr is required", ErrInvalidConfig)
+	}
+	if _, _, err := net.SplitHostPort(addr); err == nil {
+		return validateHostPort("server_addr", addr, true)
+	}
+	if strings.HasPrefix(addr, "[") && strings.HasSuffix(addr, "]") {
+		inner := addr[1 : len(addr)-1]
+		if ip, err := netip.ParseAddr(inner); err == nil && ip.Is6() {
+			return nil
+		}
+		return fmt.Errorf("%w: invalid server_addr %q", ErrInvalidConfig, addr)
+	}
+	if strings.Contains(addr, ":") {
+		if ip, err := netip.ParseAddr(addr); err == nil && ip.Is6() {
+			return nil
+		}
+		return fmt.Errorf("%w: invalid server_addr %q", ErrInvalidConfig, addr)
+	}
+	return ValidateXMineServerAddress(addr)
+}
+
 // validateHostPort verifies that addr splits cleanly into host and numeric
 // TCP port in [1, 65535], requiring a non-empty host when requireHost is set.
 func validateHostPort(field, addr string, requireHost bool) error {
 	if addr == "" {
 		return fmt.Errorf("%w: %s is required", ErrInvalidConfig, field)
+	}
+	if !utf8.ValidString(addr) || containsControlChars(addr) {
+		return fmt.Errorf("%w: invalid %s %q: contains invalid UTF-8 or control characters", ErrInvalidConfig, field, addr)
 	}
 	host, portStr, err := net.SplitHostPort(addr)
 	if err != nil {

@@ -1,0 +1,25 @@
+{
+  "listen": "0.0.0.0:25565",
+  "transport": "xmine",
+  "private_key": "REPLACE_WITH_XWALL_KEYGEN_PRIVATE_KEY",
+  "users": [
+    {
+      "name": "player1",
+      "psk": "REPLACE_WITH_XWALL_KEYGEN_PSK"
+    }
+  ],
+  "xmine": {
+    "protocol_version": 777,
+    "version_name": "26.3",
+    "motd": "Survival SMP — Whitelist Only",
+    "max_players": 20,
+    "kick_message": "{\"translate\":\"multiplayer.disconnect.not_whitelisted\"}",
+    "max_upload_mbps": 0,
+    "proxy_protocol": false
+  },
+  "api_listen": "127.0.0.1:9091",
+  "api_token": "REPLACE_WITH_XWALL_GENTOKEN_BEARER_TOKEN",
+  "stats_listen": "127.0.0.1:9090",
+  "session_idle_timeout_sec": 300,
+  "max_memory_mb": 256
+}

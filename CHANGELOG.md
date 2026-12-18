@@ -2,6 +2,43 @@
 
 All notable changes to **xwall** are documented in this file.
 
+## [2.1.0] — 2026-12-18
+
+### Added
+- **`XMINE` Minecraft Java Edition Online Mode TCP Masquerade (`internal/carrier/xmine`, `CarrierMode = 0x05`):**
+  - Direct TCP transport (`TCP :25565`) requiring no domain, Nginx, or TLS certificate, supporting Minecraft Java `1.20.5–26.3` (`protocol_version >= 766`, default `777` / `26.3`, verified against vanilla `1.21.11` / `774`).
+  - Built-in vanilla-ordered Server List Ping (SLP) decoy (`enforces_secure_chat` `*bool` defaulting to `true`, `fake_online_players`, `max_players`, custom `favicon_path`, Legacy Ping `0xFE` / `0xFE 0x01` / `MC|PingHost`, `Transfer` disconnect) plus live `fallback_addr` proxy with separate `10 s` status and `60 s` bidirectional `Play` idle timeouts.
+  - `O(1)` masked-UID covert RSA-1024-indistinguishable HMAC pre-auth gate (`internal/crypto/xmine_gate.go`), server-first encrypted `AES-128-CTR` prologue (`102..294 B`) with `< 200 ms` fail-fast `ErrAuthRejected`, chunked `320..640 B` PQ `ClientInit`, optional `PROXY v1/v2` support, and DNS `_minecraft._tcp.<host>` SRV resolution.
+  - Optional `max_upload_mbps` stealth upload pacer (`internal/mux/pacer.go` + `internal/carrier/xmine/pacer.go`): shared client `SendBatch` token bucket and server-side per-session Lane-2 bulk TCP token bucket (`128 KiB` burst, `16 KiB` `tryInteractive` allowance for `<= 4 KiB` non-bulk streams, debt carryover across read deadlines) completely bypassed by Lane-0 control/close and Lane-1 UDP.
+  - `xwall://...?mode=xmine` URI support (`mc_ver`, `mc_host`, `mc_user`, `ul_mbps`, `pool`, `idle`, `cipher`) and example configs ([examples/server-xmine.example.json](examples/server-xmine.example.json), [examples/client-xmine.example.json](examples/client-xmine.example.json)).
+- **Chrome 155 HTTP/2 Wire-Parity Framer (`internal/carrier/h2/chrome_h2.go`):**
+  - Custom `chromeH2Conn` multiplexer built directly on `golang.org/x/net/http2.Framer` + `hpack` over `uTLS HelloChrome_155` (JA4 `t13d1517h2_8daaf6152771_cb7bf5808d99`), matching Chrome 155's 4 initial `SETTINGS` (`1:65536; 2:0; 4:6291456; 6:262144`), `15 MiB` initial connection `WINDOW_UPDATE` (`15,663,105`), half-window `WINDOW_UPDATE` cadence (`~0.4 WU/MiB`), and exact `16,375 B` HTTP/2 `DATA` → `16,401 B` TLS 1.3 records with zero split-tail records.
+- **New CLI & Library Utilities:**
+  - `xwall check -c <config.json> [-type auto|server|client]` offline configuration validator.
+  - `xwall ctl -c <server.json> <status|users|useradd <name> [-psk <base64url>]|userdel <name>|kick <name>>` loopback Control API CLI client (reads `api_listen` and `api_token` from `server.json`).
+  - `xwall adduser [-transport=all|h2|xmine] [name]` transport-aware user/URI template generator.
+  - `xwallclient.ValidateURI` public URI validation helper for embedding applications.
+  - `debug.ReadBuildInfo()` version fallback when `main.version` is not injected via `-ldflags`.
+
+### Security
+- Hardened `chromeH2Conn` against RFC 9113 protocol and memory attacks: `SetMaxReadFrameSize(16384)`, strict ingress flow-control accounting with a coalescing 16-KiB stream receive buffer, and explicit rejection of `PUSH_PROMISE`, idle-stream frames, malformed response headers, `101 Switching Protocols`, non-3-digit `:status`, and `Content-Length` mismatches.
+- Disabled automatic HTTP redirects (`CheckRedirect` returning `http.ErrUseLastResponse`) in `xwall ctl` to prevent Bearer token leakage.
+- Enforced uniform full 128-byte `(0, N)` rejection sampling on `Field1` and `Field2`, unconditional 2× RSA-1024 decryption with `120..260 ms` Mojang sessionserver delay on non-matching `XMINE` clients, and byte-exact vanilla `Login Disconnect` error strings (`DecoderException`, `found N bytes extra`, `IllegalStateException: Protocol error`).
+- Enforced bracketed `[ipv6]` authority validation in `config.ParseURI` and rejected private/loopback `_minecraft._tcp` SRV targets unless `allow_private_targets` is enabled.
+- Added automated `govulncheck ./...` CVE scanning to CI (plus weekly schedule) and Dependabot configuration for Go modules and GitHub Actions.
+
+### Changed
+- `POST /api/v1/users` and `DELETE /api/v1/users/{name}` now explicitly include `"persistent": false` in their JSON responses to clarify runtime-only mutation semantics.
+- Optimized `packet-up` client handling on `chromeH2Conn` with `204 No Content` fast-complete and `WaitStreamSlot` concurrency gating.
+- Expanded regression, RFC 9113, JA4/wire-parity, CLI matrix, parser fuzz, and end-to-end test suites across all transports.
+
+### Fixed
+- Fixed `XMINE` `MC|PingHost` timeout parity, `fallback_addr` AFK `Play` idle timeout separation (`10 s` status vs. `60 s` play), and server-side `max_upload_mbps` debt carryover across stream read deadlines.
+- Fixed race-condition edge cases in Control API concurrent mutations, `chromeH2Conn` stream/window teardown, and `XDrop` backend unit boundaries.
+
+### Documentation
+- Updated `README.md`, `README.ru.md`, `docs/PROTOCOL.md`, `docs/PROTOCOL.ru.md`, `docs/BENCHMARKS.md`, `docs/BENCHMARKS.ru.md`, `SECURITY.md`, and all three benchmark SVG charts in `docs/assets/` for `v2.1.0` (`XMINE`, `chromeH2Conn`, `xwall check`, `xwall ctl`, and fresh Go `1.27.5` measurements).
+
 ## [2.0.1] — 2026-12-16
 
 ### Security

@@ -1,7 +1,7 @@
 package h2
 
 import (
-	"bytes"
+	"bufio"
 	"context"
 	"crypto/rand"
 	"encoding/binary"
@@ -58,6 +58,7 @@ type clientPacketUpLink struct {
 
 	getRespCh  chan respOrErr
 	getBody    io.ReadCloser
+	getReader  *bufio.Reader
 	getRespErr error
 
 	rmu       sync.Mutex
@@ -205,16 +206,17 @@ func (l *clientPacketUpLink) rolloverUpConn(ctx context.Context, failed *pooledH
 
 	// Never close/release dnConn while it is still serving the active GET downlink.
 	if !oldSame && oldConn != nil {
-		l.tr.releaseConn(oldConn, oldSlots, true)
+		oldBroken := oldConn.dead.Load() || oldConn.cc == nil || oldConn.cc.IsClosedOrClosing()
+		l.tr.releaseConn(oldConn, oldSlots, oldBroken)
 	}
 	return newConn, nil
 }
 
 func isUpConnRolloverErr(err error, uc *pooledH2Conn) bool {
-	if err == nil || errors.Is(err, context.Canceled) {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, errH2MaxStreams) {
 		return false
 	}
-	if uc != nil && !uc.canTakeNewRequest() {
+	if uc != nil && (uc.dead.Load() || uc.cc == nil || uc.cc.IsClosedOrClosing()) {
 		return true
 	}
 	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, net.ErrClosed) {
@@ -358,6 +360,7 @@ func (l *clientPacketUpLink) ensureGETStarted() {
 				return
 			}
 			l.getBody = resp.Body
+			l.getReader = bufio.NewReaderSize(resp.Body, h2ReadBufSize)
 			l.bodyMu.Unlock()
 			l.getRespCh <- respOrErr{resp: resp}
 		}()
@@ -545,7 +548,7 @@ func (l *clientPacketUpLink) postWorker() {
 func (l *clientPacketUpLink) coalesceTarget() int {
 	maxBatch := l.caps.MaxBatchBytes
 	if maxBatch <= 0 {
-		maxBatch = crypto.DefaultMaxBatchBytes
+		maxBatch = defaultH2SplitMaxBatch
 	}
 	target := l.maxEachPost - (maxBatch + 4)
 	if target <= 0 {
@@ -679,31 +682,79 @@ func (l *clientPacketUpLink) sendFinitePOST(seq uint64, tok string, body []byte,
 			return carrier.ErrLinkClosed
 		}
 		reqCtx, cancel := context.WithTimeout(l.linkCtx, timeout)
-		uc := l.getUpConn()
-		if !uc.canTakeNewRequest() {
-			rolled, rerr := l.rolloverUpConn(reqCtx, uc)
-			if rerr != nil {
+		var (
+			uc   *pooledH2Conn
+			resp *http.Response
+			rerr error
+		)
+		for {
+			if l.closed.Load() || l.brokenUp.Load() {
 				cancel()
-				return rerr
+				return carrier.ErrLinkClosed
 			}
-			uc = rolled
-		}
-		req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, l.scheme+"://"+l.tr.cfg.SNI+l.tr.cfg.SplitPath, bytes.NewReader(body))
-		if err != nil {
-			cancel()
-			return err
-		}
-		req.ContentLength = int64(len(body))
-		req.Header.Set("Cookie", buildGateCookieHeader(tok))
-		req.Header.Set("Content-Type", "application/octet-stream")
-		req.Header.Set("Accept-Language", "en-US,en;q=0.9")
-		req.Header.Set("Cache-Control", "no-store")
-		req.Header.Set("Sec-Fetch-Dest", "empty")
-		req.Header.Set("Sec-Fetch-Mode", "cors")
-		req.Header.Set("Sec-Fetch-Site", "same-origin")
-		req.Header.Set("User-Agent", defaultUserAgent(uc.profile))
+			uc = l.getUpConn()
+			if uc == nil || uc.dead.Load() || uc.cc == nil || uc.cc.IsClosedOrClosing() {
+				rolled, rollErr := l.rolloverUpConn(reqCtx, uc)
+				if rollErr != nil {
+					cancel()
+					return rollErr
+				}
+				uc = rolled
+			}
+			req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, l.scheme+"://"+l.tr.cfg.SNI+l.tr.cfg.SplitPath, &cappedChunkReader{data: body, maxChunk: h2MaxWriteChunkBytes})
+			if err != nil {
+				cancel()
+				return err
+			}
+			req.ContentLength = int64(len(body))
+			req.Header.Set("Cookie", buildGateCookieHeader(tok))
+			req.Header.Set("Content-Type", "application/octet-stream")
+			req.Header.Set("Accept-Language", "en-US,en;q=0.9")
+			req.Header.Set("Cache-Control", "no-store")
+			req.Header.Set("Sec-Fetch-Dest", "empty")
+			req.Header.Set("Sec-Fetch-Mode", "cors")
+			req.Header.Set("Sec-Fetch-Site", "same-origin")
+			req.Header.Set("User-Agent", defaultUserAgent(uc.profile))
 
-		resp, rerr := uc.cc.RoundTrip(req) // #nosec G704 -- configured operator endpoint
+			resp, rerr = uc.cc.RoundTrip(req) // #nosec G704 -- configured operator endpoint
+			if !errors.Is(rerr, errH2MaxStreams) {
+				break
+			}
+			if reqCtx.Err() != nil {
+				rerr = reqCtx.Err()
+				break
+			}
+			// Transient MAX_CONCURRENT_STREAMS pressure: do not burn an attempt
+			// and do not tear down the link. If sharing dnConn with limit <= 1
+			// (GET holds the only slot), roll over to a dedicated upConn;
+			// otherwise wait briefly for a slot before spilling to another conn.
+			l.upConnMu.Lock()
+			sameAsDn := l.upSameAsDn
+			l.upConnMu.Unlock()
+			if sameAsDn && uc.cc.PeerMaxStreams() <= 1 {
+				if _, rollErr := l.rolloverUpConn(reqCtx, uc); rollErr != nil {
+					rerr = rollErr
+					break
+				}
+				continue
+			}
+			slotCtx, slotCancel := context.WithTimeout(reqCtx, 15*time.Millisecond)
+			werr := uc.cc.WaitStreamSlot(slotCtx)
+			slotCancel()
+			if werr == nil {
+				continue
+			}
+			if errors.Is(werr, errH2ConnClosed) || errors.Is(werr, errH2ConnNotUsable) || errors.Is(werr, context.DeadlineExceeded) {
+				if reqCtx.Err() != nil {
+					rerr = reqCtx.Err()
+					break
+				}
+				_, _ = l.rolloverUpConn(reqCtx, uc)
+				continue
+			}
+			rerr = werr
+			break
+		}
 		if rerr != nil {
 			cancel()
 			lastErr = rerr
@@ -720,10 +771,16 @@ func (l *clientPacketUpLink) sendFinitePOST(seq uint64, tok string, body []byte,
 			}
 			continue
 		}
+		if resp.StatusCode == http.StatusNoContent {
+			_ = resp.Body.Close()
+			cancel()
+			uc.lastRecvNs.Store(time.Now().UnixNano())
+			return nil
+		}
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		_ = resp.Body.Close()
 		cancel()
-		if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusNoContent {
+		if resp.StatusCode == http.StatusOK {
 			uc.lastRecvNs.Store(time.Now().UnixNano())
 			return nil
 		}
@@ -768,7 +825,10 @@ func (l *clientPacketUpLink) RecvBatch(ctx context.Context, dst []byte) (int, er
 	}
 	l.ensureGETStarted()
 	l.bodyMu.Lock()
-	gb := l.getBody
+	if l.getReader == nil && l.getBody != nil {
+		l.getReader = bufio.NewReaderSize(l.getBody, h2ReadBufSize)
+	}
+	gb := l.getReader
 	stickyErr := l.getRespErr
 	l.bodyMu.Unlock()
 	if gb == nil && stickyErr != nil {
@@ -789,7 +849,12 @@ func (l *clientPacketUpLink) RecvBatch(ctx context.Context, dst []byte) (int, er
 				l.bodyMu.Unlock()
 				return 0, stickyErr
 			}
-			gb = res.resp.Body
+			l.bodyMu.Lock()
+			gb = l.getReader
+			l.bodyMu.Unlock()
+			if gb == nil {
+				return 0, carrier.ErrLinkClosed
+			}
 		case <-ctx.Done():
 			_ = l.Close()
 			return 0, ctx.Err()

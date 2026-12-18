@@ -15,9 +15,57 @@ const (
 	// maxCarrierMessageBytes caps a single length-prefixed HTTP/2 message to
 	// guard against malformed or adversarial length headers (64 KiB).
 	maxCarrierMessageBytes = 64 << 10
+	// h2MaxReadFrameSize matches the RFC 9113 / Chrome default
+	// SETTINGS_MAX_FRAME_SIZE (16 KiB).
+	h2MaxReadFrameSize = 16384
+	// h2MaxDataPayloadBytes is the exact HTTP/2 DATA payload length (16375 B)
+	// such that 9 B H2 frame header + 16375 B DATA = 16384 B TLS 1.3 plaintext
+	// -> 16401 B TLS 1.3 ciphertext record, matching Chromium.
+	h2MaxDataPayloadBytes = h2MaxReadFrameSize - 9
+	// defaultH2StreamMaxBatch caps stream-mode batches (5 B gRPC header) so
+	// each full bulk batch emits exactly one 16375 B DATA frame (16401 B TLS).
+	defaultH2StreamMaxBatch = h2MaxDataPayloadBytes - 5
+	// defaultH2SplitMaxBatch caps split / packet-up batches (4 B length header)
+	// so each full bulk batch emits exactly one 16375 B DATA frame (16401 B TLS).
+	defaultH2SplitMaxBatch = h2MaxDataPayloadBytes - 4
+	// h2MaxWriteChunkBytes caps each HTTP/2 request-body Read chunk so every
+	// emitted DATA frame (9 B header + 16375 B payload) fits inside one exact
+	// 16384-byte TLS 1.3 plaintext record without split-tail fragmentation.
+	h2MaxWriteChunkBytes = h2MaxDataPayloadBytes
+	// h2ReadBufSize sizes the buffered HTTP/2 body reader (>= 32 KiB) so
+	// length-prefix reads do not issue separate small Reads.
+	h2ReadBufSize = 64 << 10
 	// coalesceFrameBufSize holds a standard 16 KiB batch plus its 5-byte header.
 	coalesceFrameBufSize = 16400
 )
+
+// cappedChunkReader reads from a fixed byte slice while capping each Read call
+// to maxChunk bytes so x/net/http2 emits DATA frames that fit inside a single
+// 16 KiB TLS 1.3 record without split-tail fragmentation.
+type cappedChunkReader struct {
+	data     []byte
+	off      int
+	maxChunk int
+}
+
+func (r *cappedChunkReader) Read(p []byte) (int, error) {
+	if r.off >= len(r.data) {
+		return 0, io.EOF
+	}
+	n := len(r.data) - r.off
+	if len(p) < n {
+		n = len(p)
+	}
+	if r.maxChunk > 0 && n > r.maxChunk {
+		n = r.maxChunk
+	}
+	copy(p[:n], r.data[r.off:r.off+n])
+	r.off += n
+	if r.off >= len(r.data) {
+		return n, io.EOF
+	}
+	return n, nil
+}
 
 var (
 	frameBufPool = sync.Pool{

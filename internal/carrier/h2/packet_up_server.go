@@ -430,7 +430,7 @@ func (s *Server) handlePacketUpChunkPOST(w http.ResponseWriter, r *http.Request,
 	if s.cfg.ConfirmTimeout > 0 {
 		_ = rc.SetReadDeadline(time.Now().Add(s.cfg.ConfirmTimeout))
 	}
-	body, err := io.ReadAll(io.LimitReader(r.Body, int64(maxPost)+1))
+	body, err := readBoundedBody(r.Body, r.ContentLength, maxPost)
 	if s.cfg.ConfirmTimeout > 0 {
 		_ = rc.SetReadDeadline(time.Time{})
 	}
@@ -445,6 +445,31 @@ func (s *Server) handlePacketUpChunkPOST(w http.ResponseWriter, r *http.Request,
 	case chunkClosed, chunkOverflow:
 		s.serveDecoyNoBodyDrain(w, r, true)
 	}
+}
+
+// readBoundedBody reads up to maxBytes from r. When contentLen is known and
+// within [1, maxBytes], it allocates once and reads in full chunks instead of
+// growing from 512 B (which triggers extra HTTP/2 WINDOW_UPDATE frames and copies).
+func readBoundedBody(r io.Reader, contentLen int64, maxBytes int) ([]byte, error) {
+	if contentLen > 0 && contentLen <= int64(maxBytes) {
+		buf := make([]byte, int(contentLen))
+		if _, err := io.ReadFull(r, buf); err != nil {
+			return nil, err
+		}
+		var extra [1]byte
+		n, err := r.Read(extra[:])
+		if n > 0 {
+			over := make([]byte, len(buf)+1)
+			copy(over, buf)
+			over[len(buf)] = extra[0]
+			return over, nil
+		}
+		if err != nil && err != io.EOF {
+			return nil, err
+		}
+		return buf, nil
+	}
+	return io.ReadAll(io.LimitReader(r, int64(maxBytes)+1))
 }
 
 // writePacketUpAck sends an empty 204 No Content acknowledgement. Using 204
@@ -485,7 +510,7 @@ func (s *Server) handlePacketUpInitPOST(w http.ResponseWriter, r *http.Request, 
 			return
 		}
 	}
-	body, err := io.ReadAll(io.LimitReader(r.Body, int64(maxPost)+1))
+	body, err := readBoundedBody(r.Body, r.ContentLength, maxPost)
 	if s.cfg.InitTimeout > 0 {
 		_ = rc.SetReadDeadline(time.Time{})
 	}
@@ -542,7 +567,7 @@ func (s *Server) handlePacketUpInitPOST(w http.ResponseWriter, r *http.Request, 
 		ent.closePostDone()
 	}()
 
-	lnk := newPacketUpServerLink(s, s.allocLinkID(), s.cfg.MaxBatchBytes, uplinkID, macKey, 1)
+	lnk := newPacketUpServerLink(s, s.allocLinkID(), s.splitMaxBatchBytes(), uplinkID, macKey, 1)
 	if !s.registerPacketUpLink(uplinkID, lnk) {
 		_ = lnk.Close()
 		releaseConfirmOnce()

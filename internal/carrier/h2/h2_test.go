@@ -1597,12 +1597,12 @@ func TestH2PreAuthPerIPBehindUnixSocketWithXRealIP(t *testing.T) {
 		t.Fatal(err)
 	}
 	srv, err := NewServer(ServerConfig{
-		Listen:             "127.0.0.1:0",
+		Listen:             "unix:/tmp/xwall-test-unix-ip.sock",
 		Transport:          "h2c",
 		Path:               "/unix-ip",
 		SrvCtx:             srvCtx,
 		MaxHandshakesPerIP: 2,
-		InitTimeout:        500 * time.Millisecond,
+		InitTimeout:        5 * time.Second,
 		OnLink: func(link carrier.Link, _ *crypto.PeerInfo, sealer *crypto.Sealer, opener *crypto.Opener) error {
 			sealer.ClearKeys()
 			opener.ClearKeys()
@@ -1636,22 +1636,31 @@ func TestH2PreAuthPerIPBehindUnixSocketWithXRealIP(t *testing.T) {
 		return func() { _ = body.Close() }, ch
 	}
 
+	waitIPCount := func(bucket string, want int) {
+		t.Helper()
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			srv.ipMu.Lock()
+			c := srv.ipCounts[bucket]
+			srv.ipMu.Unlock()
+			if c == want {
+				return
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
+		srv.ipMu.Lock()
+		got := srv.ipCounts[bucket]
+		srv.ipMu.Unlock()
+		t.Fatalf("timed out waiting for ipCounts[%q] == %d (got %d)", bucket, want, got)
+	}
+
 	stop1, _ := holdSlowReq("@", "198.51.100.10")
 	stop2, _ := holdSlowReq("@", "198.51.100.10")
 	defer stop1()
 	defer stop2()
 
-	// Wait until both slow handshakes occupy 2/2 slots for 198.51.100.10.
-	deadline := time.Now().Add(time.Second)
-	for time.Now().Before(deadline) {
-		srv.ipMu.Lock()
-		c := srv.ipCounts["198.51.100.10"]
-		srv.ipMu.Unlock()
-		if c == 2 {
-			break
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
+	// Wait deterministically until both slow handshakes occupy 2/2 slots for 198.51.100.10.
+	waitIPCount("198.51.100.10", 2)
 
 	// 3rd request for 198.51.100.10 over unix "@" must be rejected immediately (404).
 	stop3, st3 := holdSlowReq("@", "198.51.100.10")
@@ -1662,29 +1671,22 @@ func TestH2PreAuthPerIPBehindUnixSocketWithXRealIP(t *testing.T) {
 
 	// Different X-Real-IP 198.51.100.11 over unix "@" succeeds into pre-auth body wait.
 	stopOther, stOther := holdSlowReq("@", "198.51.100.11")
+	waitIPCount("198.51.100.11", 1)
 	select {
 	case code := <-stOther:
 		t.Fatalf("different X-Real-IP was unexpectedly blocked early with %d", code)
-	case <-time.After(40 * time.Millisecond):
+	default:
 	}
 	stopOther()
 	<-stOther
+	waitIPCount("198.51.100.11", 0)
 
 	// Missing X-Real-IP over unix "@" uses conservative unix-unknown bucket and caps at 2.
 	stopU1, _ := holdSlowReq("@", "")
 	stopU2, _ := holdSlowReq("@", "")
 	defer stopU1()
 	defer stopU2()
-	deadline = time.Now().Add(time.Second)
-	for time.Now().Before(deadline) {
-		srv.ipMu.Lock()
-		c := srv.ipCounts[unixUnknownIPBucket]
-		srv.ipMu.Unlock()
-		if c == 2 {
-			break
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
+	waitIPCount(unixUnknownIPBucket, 2)
 	stopU3, stU3 := holdSlowReq("@", "not-an-ip")
 	defer stopU3()
 	if code := <-stU3; code != http.StatusNotFound {

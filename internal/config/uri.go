@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
@@ -44,6 +45,9 @@ func ParseURI(raw string) (*ClientConfig, string, error) {
 	if u.Host == "" {
 		return nil, "", fmt.Errorf("%w: missing server host:port", ErrInvalidURI)
 	}
+	if strings.Count(u.Host, ":") > 1 && !strings.HasPrefix(u.Host, "[") {
+		return nil, "", fmt.Errorf("%w: IPv6 address in URI authority must be enclosed in square brackets: %q", ErrInvalidURI, u.Host)
+	}
 	if u.Path != "" && u.Path != "/" {
 		return nil, "", fmt.Errorf("%w: unexpected path %q (pass HTTP path in ?path=)", ErrInvalidURI, u.Path)
 	}
@@ -57,7 +61,8 @@ func ParseURI(raw string) (*ClientConfig, string, error) {
 	}
 	for k, vals := range q {
 		switch k {
-		case "pbk", "sni", "path", "split_path", "mode", "fp", "pool", "idle", "h2_streams", "dl", "cipher", "pcs", "dl_sni", "dl_pcs":
+		case "pbk", "sni", "path", "split_path", "mode", "fp", "pool", "idle", "h2_streams", "dl", "cipher", "pcs", "dl_sni", "dl_pcs",
+			"mc_ver", "mc_host", "mc_user", "ul_mbps":
 		default:
 			return nil, "", fmt.Errorf("%w: unknown query parameter %q", ErrInvalidURI, k)
 		}
@@ -68,6 +73,63 @@ func ParseURI(raw string) (*ClientConfig, string, error) {
 	pbk := q.Get("pbk")
 	if pbk == "" {
 		return nil, "", fmt.Errorf("%w: missing pbk query parameter", ErrInvalidURI)
+	}
+
+	mode := q.Get("mode")
+	if mode == "xmine" {
+		for _, forbidden := range []string{"path", "split_path", "sni", "fp", "h2_streams", "dl", "dl_sni", "pcs", "dl_pcs"} {
+			if q.Has(forbidden) {
+				return nil, "", fmt.Errorf("%w: parameter %q is not allowed in mode=xmine", ErrInvalidURI, forbidden)
+			}
+		}
+		pool := DefaultXMinePoolSize
+		if poolStr := q.Get("pool"); poolStr != "" {
+			p, perr := strconv.Atoi(poolStr)
+			if perr != nil || p <= 0 || p > MaxPoolSize {
+				return nil, "", fmt.Errorf("%w: invalid pool parameter %q", ErrInvalidURI, poolStr)
+			}
+			pool = p
+		}
+		xmCfg := &XMineClientConfig{
+			ServerAddress: q.Get("mc_host"),
+			Username:      q.Get("mc_user"),
+		}
+		if q.Has("mc_ver") {
+			verStr := q.Get("mc_ver")
+			v, verr := strconv.Atoi(verStr)
+			if verr != nil || v < MinXMineProtocolVersion || v > MaxXMineProtocolVersion {
+				return nil, "", fmt.Errorf("%w: invalid mc_ver parameter %q", ErrInvalidURI, verStr)
+			}
+			xmCfg.ProtocolVersion = v
+		}
+		if ulStr := q.Get("ul_mbps"); ulStr != "" {
+			ul, uerr := strconv.ParseFloat(ulStr, 64)
+			if uerr != nil {
+				return nil, "", fmt.Errorf("%w: invalid ul_mbps parameter %q", ErrInvalidURI, ulStr)
+			}
+			xmCfg.MaxUploadMbps = ul
+		}
+		cfg := &ClientConfig{
+			Socks5Listen:    DefaultSocks5Listen,
+			Transport:       "xmine",
+			XMine:           xmCfg,
+			ServerAddr:      u.Host,
+			ServerPubKey:    pbk,
+			PSK:             u.User.Username(),
+			Cipher:          q.Get("cipher"),
+			PoolSize:        pool,
+			IdlePoolTimeout: q.Get("idle"),
+		}
+		if err := cfg.Validate(); err != nil {
+			return nil, "", fmt.Errorf("%w: %w", ErrInvalidURI, err)
+		}
+		return cfg, u.Fragment, nil
+	}
+
+	for _, xmOnly := range []string{"mc_ver", "mc_host", "mc_user", "ul_mbps"} {
+		if q.Has(xmOnly) {
+			return nil, "", fmt.Errorf("%w: parameter %q requires mode=xmine", ErrInvalidURI, xmOnly)
+		}
 	}
 
 	pool := DefaultPoolSize
@@ -133,6 +195,56 @@ func FormatURI(cfg *ClientConfig, nodeName string) string {
 	if pbk == "" && cfg.ServerPubKeyBytes != ([crypto.KeyLen]byte{}) {
 		pbk = base64.RawURLEncoding.EncodeToString(cfg.ServerPubKeyBytes[:])
 	}
+	if cfg.IsXMine() {
+		pool := cfg.PoolSize
+		if pool <= 0 {
+			pool = DefaultXMinePoolSize
+		}
+		var b strings.Builder
+		b.WriteString("xwall://")
+		b.WriteString(psk)
+		b.WriteByte('@')
+		b.WriteString(formatURIHostPort(cfg.ServerAddr))
+		b.WriteString("?mode=xmine&pbk=")
+		b.WriteString(url.QueryEscape(pbk))
+		if cfg.XMine != nil {
+			if cfg.XMine.ProtocolVersion > 0 && cfg.XMine.ProtocolVersion != DefaultXMineProtocolVersion {
+				b.WriteString("&mc_ver=")
+				b.WriteString(strconv.Itoa(cfg.XMine.ProtocolVersion))
+			}
+			if cfg.XMine.ServerAddress != "" {
+				b.WriteString("&mc_host=")
+				b.WriteString(url.QueryEscape(cfg.XMine.ServerAddress))
+			}
+			if cfg.XMine.Username != "" {
+				b.WriteString("&mc_user=")
+				b.WriteString(url.QueryEscape(cfg.XMine.Username))
+			}
+			if cfg.XMine.MaxUploadMbps > 0 {
+				b.WriteString("&ul_mbps=")
+				b.WriteString(strconv.FormatFloat(cfg.XMine.MaxUploadMbps, 'f', -1, 64))
+			}
+		}
+		if pool != DefaultXMinePoolSize {
+			b.WriteString("&pool=")
+			b.WriteString(strconv.Itoa(pool))
+		}
+		if cfg.IdlePoolTimeout != "" && cfg.IdlePoolTimeout != DefaultIdlePoolTimeout.String() {
+			b.WriteString("&idle=")
+			b.WriteString(url.QueryEscape(cfg.IdlePoolTimeout))
+		}
+		if cfg.Cipher != "" && cfg.Cipher != DefaultCipher {
+			b.WriteString("&cipher=")
+			b.WriteString(url.QueryEscape(cfg.Cipher))
+		}
+		if nodeName != "" {
+			b.WriteByte('#')
+			u := url.URL{Fragment: nodeName}
+			b.WriteString(strings.TrimPrefix(u.String(), "#"))
+		}
+		return b.String()
+	}
+
 	pool := cfg.PoolSize
 	if pool <= 0 {
 		pool = DefaultPoolSize
@@ -206,6 +318,12 @@ func FormatURI(cfg *ClientConfig, nodeName string) string {
 }
 
 func formatURIHostPort(addr string) string {
+	addr = strings.TrimSpace(addr)
+	if !strings.HasPrefix(addr, "[") && strings.Count(addr, ":") >= 2 {
+		if ip, err := netip.ParseAddr(addr); err == nil && ip.Is6() {
+			addr = "[" + addr + "]"
+		}
+	}
 	if !strings.Contains(addr, "%") {
 		return addr
 	}
@@ -216,6 +334,9 @@ func formatURIHostPort(addr string) string {
 func validateURIFragment(frag string) error {
 	if frag == "" {
 		return nil
+	}
+	if !utf8.ValidString(frag) {
+		return fmt.Errorf("fragment contains invalid UTF-8")
 	}
 	if utf8.RuneCountInString(frag) > maxURIFragmentRunes {
 		return fmt.Errorf("fragment exceeds %d characters", maxURIFragmentRunes)

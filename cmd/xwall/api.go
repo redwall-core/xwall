@@ -94,6 +94,8 @@ func newControlAPIHTTPServer(srvCtx *crypto.ServerContext, registry *mux.ServerR
 		writeAPIJSON(w, http.StatusOK, map[string]any{"users": users})
 	})
 
+	// POST /api/v1/users registers a user in memory only (not persisted to
+	// server.json; cleared on restart or SIGHUP reload).
 	muxHTTP.HandleFunc("POST /api/v1/users", func(w http.ResponseWriter, r *http.Request) {
 		var req apiAddUserRequest
 		if code, msg := decodeStrictAPIJSON(w, r, &req); code != 0 {
@@ -128,9 +130,14 @@ func newControlAPIHTTPServer(srvCtx *crypto.ServerContext, registry *mux.ServerR
 			return
 		}
 		log.Printf("xwall api add_user user=%s", req.Name)
-		writeAPIJSON(w, http.StatusCreated, map[string]string{"name": req.Name})
+		writeAPIJSON(w, http.StatusCreated, map[string]any{
+			"name":       req.Name,
+			"persistent": false,
+		})
 	})
 
+	// DELETE /api/v1/users/{name} revokes a user in memory only (not persisted
+	// to server.json; server.json remains authoritative on restart/SIGHUP).
 	muxHTTP.HandleFunc("DELETE /api/v1/users/{name}", func(w http.ResponseWriter, r *http.Request) {
 		name := r.PathValue("name")
 		if err := config.ValidateUserName(name); err != nil {
@@ -156,6 +163,7 @@ func newControlAPIHTTPServer(srvCtx *crypto.ServerContext, registry *mux.ServerR
 		writeAPIJSON(w, http.StatusOK, map[string]any{
 			"name":            name,
 			"kicked_sessions": kicked,
+			"persistent":      false,
 		})
 	})
 
@@ -283,6 +291,7 @@ func reloadServerUsers(cfgPath string, initialCfg *config.ServerConfig, srvCtx *
 	}
 	defer func() {
 		clear(newCfg.PrivateKeyBytes[:])
+		clear(newCfg.PSKBytes[:])
 		for i := range newCfg.UserCredentials {
 			clear(newCfg.UserCredentials[i].PSK[:])
 		}
@@ -307,6 +316,7 @@ func reloadServerUsers(cfgPath string, initialCfg *config.ServerConfig, srvCtx *
 		warnIfRestartValueChanged("session_idle_timeout_sec", initialCfg.SessionIdleTimeoutSec != newCfg.SessionIdleTimeoutSec)
 		warnIfRestartValueChanged("max_memory_mb", initialCfg.EffectiveMaxMemoryMB() != newCfg.EffectiveMaxMemoryMB())
 		warnIfRestartValueChanged("xdrop", !reflect.DeepEqual(initialCfg.XDrop, newCfg.XDrop))
+		warnIfRestartValueChanged("xmine", !reflect.DeepEqual(initialCfg.XMine, newCfg.XMine))
 	}
 	if h2Srv != nil {
 		if rerr := h2Srv.ReloadTLS(); rerr != nil {

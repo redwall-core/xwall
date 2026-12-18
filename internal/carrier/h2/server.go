@@ -277,9 +277,6 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	if cfg.ConfirmTimeout <= 0 {
 		cfg.ConfirmTimeout = defaultConfirmTimeout
 	}
-	if cfg.MaxBatchBytes <= 0 {
-		cfg.MaxBatchBytes = crypto.DefaultMaxBatchBytes
-	}
 	if cfg.MaxBatchBytes > maxCarrierMessageBytes {
 		return nil, fmt.Errorf("xwall h2: MaxBatchBytes %d exceeds maximum framed message size %d", cfg.MaxBatchBytes, maxCarrierMessageBytes)
 	}
@@ -394,9 +391,9 @@ func (s *Server) ServeListener(ctx context.Context, ln net.Listener) error {
 		},
 		HTTP2: &http.HTTP2Config{
 			MaxConcurrentStreams:          256,
-			MaxReadFrameSize:              maxCarrierMessageBytes,
-			MaxReceiveBufferPerConnection: 16 << 20,
-			MaxReceiveBufferPerStream:     4 << 20,
+			MaxReadFrameSize:              h2MaxReadFrameSize,
+			MaxReceiveBufferPerConnection: 15 << 20,
+			MaxReceiveBufferPerStream:     6 << 20,
 		},
 	}
 	if s.cfg.Transport == "tls" {
@@ -924,7 +921,7 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	lnk := newServerStreamLink(s.allocLinkID(), s.cfg.MaxBatchBytes, r.Body, w, flusher)
+	lnk := newServerStreamLink(s.allocLinkID(), s.streamMaxBatchBytes(), r.Body, w, flusher)
 	defer func() {
 		lnk.markHandlerExited()
 		lnk.markReadHandlerExited()
@@ -1232,7 +1229,7 @@ func (s *Server) handleSplitPOST(w http.ResponseWriter, r *http.Request) {
 	}
 	s.removeSplitFromMap(ent)
 
-	lnk := newServerSplitLink(s.allocLinkID(), carrier.Direction(peer.Role), s.cfg.MaxBatchBytes, r.Body, w, ent.getWriter, ent.getFlush)
+	lnk := newServerSplitLink(s.allocLinkID(), carrier.Direction(peer.Role), s.splitMaxBatchBytes(), r.Body, w, ent.getWriter, ent.getFlush)
 	defer lnk.markReadHandlerExited()
 	if aerr := s.cfg.OnLink(lnk, peer, sealer, opener); aerr != nil {
 		sealer.ClearKeys()
@@ -1718,6 +1715,20 @@ func extractRemoteIP(remoteAddr string) string {
 	return host
 }
 
+func (s *Server) streamMaxBatchBytes() int {
+	if s.cfg.MaxBatchBytes > 0 {
+		return s.cfg.MaxBatchBytes
+	}
+	return defaultH2StreamMaxBatch
+}
+
+func (s *Server) splitMaxBatchBytes() int {
+	if s.cfg.MaxBatchBytes > 0 {
+		return s.cfg.MaxBatchBytes
+	}
+	return defaultH2SplitMaxBatch
+}
+
 func (s *Server) allocLinkID() uint32 {
 	id := s.nextID.Add(1)
 	if id == 0 {
@@ -1936,6 +1947,7 @@ type serverLinkBase struct {
 	caps       carrier.Capabilities
 	grpcPrefix bool
 	r          io.ReadCloser
+	br         *bufio.Reader
 	readW      http.ResponseWriter
 	w          http.ResponseWriter
 	flusher    http.Flusher
@@ -1966,6 +1978,7 @@ func newServerStreamLink(id uint32, maxBatch int, r io.ReadCloser, w http.Respon
 		},
 		grpcPrefix: true,
 		r:          r,
+		br:         bufio.NewReaderSize(r, h2ReadBufSize),
 		readW:      w,
 		w:          w,
 		flusher:    flusher,
@@ -1988,6 +2001,7 @@ func newServerSplitLink(id uint32, dir carrier.Direction, maxBatch int, r io.Rea
 			},
 			grpcPrefix: false,
 			r:          r,
+			br:         bufio.NewReaderSize(r, h2ReadBufSize),
 			readW:      postW,
 			w:          w,
 			flusher:    flusher,
@@ -2084,7 +2098,11 @@ func (l *serverLinkBase) RecvBatch(ctx context.Context, dst []byte) (int, error)
 			}
 		})
 	}
-	n, err := readMessage(l.r, l.grpcPrefix, dst)
+	var reader io.Reader = l.r
+	if l.br != nil {
+		reader = l.br
+	}
+	n, err := readMessage(reader, l.grpcPrefix, dst)
 	if stop != nil {
 		l.readEpoch.Add(1)
 		stop()
