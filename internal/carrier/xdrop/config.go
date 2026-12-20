@@ -92,6 +92,9 @@ func isPermanentStorageErr(err error) bool {
 	if err == nil {
 		return false
 	}
+	if errors.Is(err, carrier.ErrPermanent) {
+		return true
+	}
 	if errors.Is(err, ErrPermanentStorage) {
 		return true
 	}

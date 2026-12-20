@@ -452,6 +452,25 @@ func (b *GDriveBackend) getAccessToken(ctx context.Context) (string, error) {
 	}
 }
 
+func formatGDriveStatusErr(op string, status int, body []byte, isRootNotFound bool) error {
+	bodyStr := strings.TrimSpace(string(body))
+	permanent := false
+	switch status {
+	case http.StatusUnauthorized:
+		permanent = true
+	case http.StatusForbidden:
+		permanent = !isDriveRateLimitBody(body)
+	case http.StatusBadRequest:
+		permanent = strings.Contains(bodyStr, "invalid_grant")
+	case http.StatusNotFound:
+		permanent = isRootNotFound
+	}
+	if permanent {
+		return fmt.Errorf("%w: %s: status %d: %s", ErrPermanentStorage, op, status, bodyStr)
+	}
+	return fmt.Errorf("%s: status %d: %s", op, status, bodyStr)
+}
+
 func (b *GDriveBackend) fetchOAuthToken(ctx context.Context, clientID string, clientSecret, refreshToken []byte) (string, int, error) {
 	form := url.Values{}
 	form.Set("client_id", clientID)
@@ -478,7 +497,7 @@ func (b *GDriveBackend) fetchOAuthToken(ctx context.Context, clientID string, cl
 		return "", 0, fmt.Errorf("gdrive oauth read: %w", err)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return "", 0, fmt.Errorf("gdrive oauth status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		return "", 0, formatGDriveStatusErr("gdrive oauth", resp.StatusCode, body, false)
 	}
 	var parsed struct {
 		AccessToken string `json:"access_token"`
@@ -695,7 +714,7 @@ func (b *GDriveBackend) Put(ctx context.Context, key string, body []byte) error 
 		if attempts > 1 {
 			b.cachePut(key, cachedDriveFile{maybeDup: true})
 		}
-		return fmt.Errorf("gdrive put %s: status %d: %s", key, resp.StatusCode, strings.TrimSpace(string(respBody)))
+		return formatGDriveStatusErr("gdrive put "+key, resp.StatusCode, respBody, true)
 	}
 	var created struct {
 		ID string `json:"id"`
@@ -746,7 +765,7 @@ func (b *GDriveBackend) lookupFiles(ctx context.Context, key string, pageSize in
 		return nil, fmt.Errorf("gdrive lookup %s read: %w", key, err)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("gdrive lookup %s: status %d: %s", key, resp.StatusCode, strings.TrimSpace(string(respBody)))
+		return nil, formatGDriveStatusErr("gdrive lookup "+key, resp.StatusCode, respBody, true)
 	}
 	var parsed struct {
 		Files []driveFileItem `json:"files"`
@@ -847,7 +866,7 @@ func (b *GDriveBackend) getWithID(ctx context.Context, key string, maxBytes int6
 		if len(errBody) > 512 {
 			errBody = errBody[:512]
 		}
-		return nil, 0, false, entry.id, fmt.Errorf("gdrive get %s: status %d: %s", key, resp.StatusCode, strings.TrimSpace(string(errBody)))
+		return nil, 0, false, entry.id, formatGDriveStatusErr("gdrive get "+key, resp.StatusCode, errBody, false)
 	}
 	if maxBytes > 0 && resp.ContentLength > maxBytes {
 		return nil, resp.ContentLength, true, entry.id, ErrObjectTooLarge
@@ -909,7 +928,7 @@ func (b *GDriveBackend) List(ctx context.Context, prefix string, maxKeys int) ([
 			return nil, fmt.Errorf("gdrive list %s read: %w", prefix, rerr)
 		}
 		if resp.StatusCode != http.StatusOK {
-			return nil, fmt.Errorf("gdrive list %s: status %d: %s", prefix, resp.StatusCode, strings.TrimSpace(string(respBody)))
+			return nil, formatGDriveStatusErr("gdrive list "+prefix, resp.StatusCode, respBody, true)
 		}
 		var parsed struct {
 			NextPageToken string          `json:"nextPageToken"`

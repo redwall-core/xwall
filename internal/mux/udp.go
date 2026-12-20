@@ -438,6 +438,20 @@ func (s *Session) recordClosedUDPFlowLocked(id uint32, nowNs int64) {
 	exp := nowNs + int64(closedUDPFlowTTL)
 	if _, exists := s.closedUDPFlows[id]; exists {
 		s.closedUDPFlows[id] = exp
+		// Move existing ID to the tail so FIFO head remains the oldest expiration.
+		for i := 0; i < s.closedUDPCount; i++ {
+			idx := (s.closedUDPHead + i) % maxClosedUDPFlowEntries
+			if s.closedUDPRing[idx] == id {
+				for j := i; j < s.closedUDPCount-1; j++ {
+					dst := (s.closedUDPHead + j) % maxClosedUDPFlowEntries
+					src := (s.closedUDPHead + j + 1) % maxClosedUDPFlowEntries
+					s.closedUDPRing[dst] = s.closedUDPRing[src]
+				}
+				tail := (s.closedUDPHead + s.closedUDPCount - 1) % maxClosedUDPFlowEntries
+				s.closedUDPRing[tail] = id
+				break
+			}
+		}
 		return
 	}
 	if s.closedUDPCount == maxClosedUDPFlowEntries {

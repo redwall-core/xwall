@@ -2,6 +2,7 @@ package mux
 
 import (
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -104,6 +105,10 @@ func (b *uploadTokenBucket) tryInteractive(n int) bool {
 // the debt forward so high-rate buckets (e.g. 1000 Mbps) avoid timer
 // quantization throughput loss.
 func (b *uploadTokenBucket) wait(done <-chan struct{}, deadline time.Time, n int) {
+	b.waitDynamic(done, nil, nil, deadline, n)
+}
+
+func (b *uploadTokenBucket) waitDynamic(done <-chan struct{}, wake <-chan struct{}, deadlineNs *atomic.Int64, initialDeadline time.Time, n int) {
 	if b == nil || n <= 0 {
 		return
 	}
@@ -140,8 +145,16 @@ func (b *uploadTokenBucket) wait(done <-chan struct{}, deadline time.Time, n int
 		if rem <= 0 {
 			return
 		}
-		if !deadline.IsZero() {
-			dlRem := time.Until(deadline)
+		dl := initialDeadline
+		if deadlineNs != nil {
+			if ns := deadlineNs.Load(); ns == 0 {
+				dl = time.Time{}
+			} else {
+				dl = time.Unix(0, ns)
+			}
+		}
+		if !dl.IsZero() {
+			dlRem := time.Until(dl)
 			if dlRem <= 0 {
 				return
 			}
@@ -158,6 +171,8 @@ func (b *uploadTokenBucket) wait(done <-chan struct{}, deadline time.Time, n int
 		case <-done:
 			timer.Stop()
 			return
+		case <-wake:
+			timer.Stop()
 		case <-timer.C:
 		}
 	}

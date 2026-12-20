@@ -5,9 +5,6 @@ import (
 	"crypto/sha256"
 	"crypto/sha512"
 	"fmt"
-	"io"
-
-	"golang.org/x/crypto/hkdf"
 )
 
 const (
@@ -19,6 +16,75 @@ const (
 	xmineUIDMaskInfo   = "xmine-uid-mask-v1"
 	xmineCTRInfo       = "xmine-ctr-v1"
 )
+
+var (
+	xmineGateKeyInfoBytes   = []byte(xmineGateKeyInfo)
+	xmineGateTagDomainBytes = []byte(xmineGateTagDomain)
+	xmineUIDMaskInfoBytes   = []byte(xmineUIDMaskInfo)
+	xmineCTRInfoBytes       = []byte(xmineCTRInfo)
+)
+
+// hmacSHA256Parts computes RFC 2104 HMAC-SHA256(key0||key1||key2, m0||m1||m2||m3||m4)
+// using stack-allocated SHA-256 state so hot-path gate verification stays allocation-free.
+func hmacSHA256Parts(key0, key1, key2, m0, m1, m2, m3, m4 []byte) [sha256.Size]byte {
+	var k [sha256.BlockSize]byte
+	keyLen := len(key0) + len(key1) + len(key2)
+	h := sha256.New()
+	if keyLen > sha256.BlockSize {
+		if len(key0) > 0 {
+			_, _ = h.Write(key0)
+		}
+		if len(key1) > 0 {
+			_, _ = h.Write(key1)
+		}
+		if len(key2) > 0 {
+			_, _ = h.Write(key2)
+		}
+		h.Sum(k[:0])
+		h.Reset()
+	} else {
+		n := copy(k[:], key0)
+		n += copy(k[n:], key1)
+		copy(k[n:], key2)
+	}
+
+	var pad [sha256.BlockSize]byte
+	for i := range pad {
+		pad[i] = k[i] ^ 0x36
+	}
+	_, _ = h.Write(pad[:])
+	if len(m0) > 0 {
+		_, _ = h.Write(m0)
+	}
+	if len(m1) > 0 {
+		_, _ = h.Write(m1)
+	}
+	if len(m2) > 0 {
+		_, _ = h.Write(m2)
+	}
+	if len(m3) > 0 {
+		_, _ = h.Write(m3)
+	}
+	if len(m4) > 0 {
+		_, _ = h.Write(m4)
+	}
+	var inner [sha256.Size]byte
+	h.Sum(inner[:0])
+
+	for i := range pad {
+		pad[i] = k[i] ^ 0x5c
+	}
+	h.Reset()
+	_, _ = h.Write(pad[:])
+	_, _ = h.Write(inner[:])
+	var out [sha256.Size]byte
+	h.Sum(out[:0])
+
+	clear(k[:])
+	clear(pad[:])
+	clear(inner[:])
+	return out
+}
 
 // DeriveXMineUserID computes the 8-byte XMINE pre-auth lookup identifier
 // SHA384("xwall-uid" || psk)[:8].
@@ -41,16 +107,12 @@ func DeriveXMineUIDMask(serverPubKey, pubKeyDER, verifyToken, field1 []byte) ([X
 	if len(serverPubKey) != KeyLen {
 		return out, fmt.Errorf("%w: server pubkey len %d, want %d", ErrPeerKey, len(serverPubKey), KeyLen)
 	}
-	salt := make([]byte, 0, len(pubKeyDER)+len(verifyToken)+len(field1))
-	salt = append(salt, pubKeyDER...)
-	salt = append(salt, verifyToken...)
-	salt = append(salt, field1...)
-	defer clear(salt)
-
-	kdf := hkdf.New(sha256.New, serverPubKey, salt, []byte(xmineUIDMaskInfo))
-	if _, err := io.ReadFull(kdf, out[:]); err != nil {
-		return out, fmt.Errorf("hkdf %q: %w", xmineUIDMaskInfo, err)
-	}
+	prk := hmacSHA256Parts(pubKeyDER, verifyToken, field1, serverPubKey, nil, nil, nil, nil)
+	ctr := [1]byte{1}
+	t1 := hmacSHA256Parts(prk[:], nil, nil, xmineUIDMaskInfoBytes, ctr[:], nil, nil, nil)
+	copy(out[:], t1[:XMineUserIDLen])
+	clear(prk[:])
+	clear(t1[:])
 	return out, nil
 }
 
@@ -61,25 +123,17 @@ func DeriveXMineGateKey(psk []byte) ([32]byte, error) {
 	if len(psk) != PSKLen {
 		return out, fmt.Errorf("%w: psk len %d, want %d", ErrHandshakeAuth, len(psk), PSKLen)
 	}
-	kdf := hkdf.New(sha256.New, psk, nil, []byte(xmineGateKeyInfo))
-	if _, err := io.ReadFull(kdf, out[:]); err != nil {
-		return out, fmt.Errorf("hkdf %q: %w", xmineGateKeyInfo, err)
-	}
+	prk := hmacSHA256Parts(nil, nil, nil, psk, nil, nil, nil, nil)
+	ctr := [1]byte{1}
+	out = hmacSHA256Parts(prk[:], nil, nil, xmineGateKeyInfoBytes, ctr[:], nil, nil, nil)
+	clear(prk[:])
 	return out, nil
 }
 
 // ComputeXMineGateTag computes the 32-byte XMINE covert pre-auth gate tag
 // HMAC-SHA256(gateKey, "xmine-gate-v1" || pubKeyDER || verifyToken || field1 || maskedUID).
 func ComputeXMineGateTag(gateKey *[32]byte, pubKeyDER, verifyToken, field1, maskedUID []byte) [32]byte {
-	mac := hmac.New(sha256.New, gateKey[:])
-	_, _ = mac.Write([]byte(xmineGateTagDomain))
-	_, _ = mac.Write(pubKeyDER)
-	_, _ = mac.Write(verifyToken)
-	_, _ = mac.Write(field1)
-	_, _ = mac.Write(maskedUID)
-	var out [32]byte
-	mac.Sum(out[:0])
-	return out
+	return hmacSHA256Parts(gateKey[:], nil, nil, xmineGateTagDomainBytes, pubKeyDER, verifyToken, field1, maskedUID)
 }
 
 // DeriveXMineCTRMaterial derives 64 bytes of post-login AES-128-CTR stream
@@ -90,16 +144,16 @@ func DeriveXMineCTRMaterial(psk, verifyToken, field1, field2Tag []byte) ([64]byt
 	if len(psk) != PSKLen {
 		return out, fmt.Errorf("%w: psk len %d, want %d", ErrHandshakeAuth, len(psk), PSKLen)
 	}
-	salt := make([]byte, 0, len(verifyToken)+len(field1)+len(field2Tag))
-	salt = append(salt, verifyToken...)
-	salt = append(salt, field1...)
-	salt = append(salt, field2Tag...)
-	defer clear(salt)
-
-	kdf := hkdf.New(sha256.New, psk, salt, []byte(xmineCTRInfo))
-	if _, err := io.ReadFull(kdf, out[:]); err != nil {
-		return out, fmt.Errorf("hkdf %q: %w", xmineCTRInfo, err)
-	}
+	prk := hmacSHA256Parts(verifyToken, field1, field2Tag, psk, nil, nil, nil, nil)
+	ctr := [1]byte{1}
+	t1 := hmacSHA256Parts(prk[:], nil, nil, xmineCTRInfoBytes, ctr[:], nil, nil, nil)
+	ctr[0] = 2
+	t2 := hmacSHA256Parts(prk[:], nil, nil, t1[:], xmineCTRInfoBytes, ctr[:], nil, nil)
+	copy(out[:32], t1[:])
+	copy(out[32:], t2[:])
+	clear(prk[:])
+	clear(t1[:])
+	clear(t2[:])
 	return out, nil
 }
 
@@ -137,17 +191,12 @@ func (s *ServerContext) VerifyXMineGate(pubKeyDER, verifyToken, field1, field2 [
 	s.usersMu.RLock()
 	cands := append(candStack[:0], s.usersByXMineID[candidateUID]...)
 	s.usersMu.RUnlock()
-	defer func() {
-		for i := range cands {
-			clear(cands[i].PSK[:])
-			clear(cands[i].xmineGateKey[:])
-		}
-	}()
 
 	wantTag := field2[:32]
 	if len(cands) == 0 {
 		var dummyKey [32]byte
-		_ = ComputeXMineGateTag(&dummyKey, pubKeyDER, verifyToken, field1, maskedUID)
+		dummyTag := ComputeXMineGateTag(&dummyKey, pubKeyDER, verifyToken, field1, maskedUID)
+		_ = hmac.Equal(dummyTag[:], wantTag)
 		return "", zeroCTR, false
 	}
 
@@ -156,7 +205,6 @@ func (s *ServerContext) VerifyXMineGate(pubKeyDER, verifyToken, field1, field2 [
 		matchedName string
 		matchedPSK  [PSKLen]byte
 	)
-	defer clear(matchedPSK[:])
 
 	for i := range cands {
 		tag := ComputeXMineGateTag(&cands[i].xmineGateKey, pubKeyDER, verifyToken, field1, maskedUID)
@@ -165,12 +213,15 @@ func (s *ServerContext) VerifyXMineGate(pubKeyDER, verifyToken, field1, field2 [
 			matchedName = cands[i].Name
 			matchedPSK = cands[i].PSK
 		}
+		cands[i].clearSecrets()
 	}
 
 	if !matched {
+		clear(matchedPSK[:])
 		return "", zeroCTR, false
 	}
 	ctrMat, err := DeriveXMineCTRMaterial(matchedPSK[:], verifyToken, field1, wantTag)
+	clear(matchedPSK[:])
 	if err != nil {
 		return "", zeroCTR, false
 	}

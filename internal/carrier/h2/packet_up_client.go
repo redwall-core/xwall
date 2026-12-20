@@ -402,11 +402,6 @@ func (l *clientPacketUpLink) SendBatch(ctx context.Context, payload []byte) erro
 
 	l.ensureGETStarted()
 
-	// Frame as 4B big-endian length + payload.
-	framed := make([]byte, 4+len(payload))
-	binary.BigEndian.PutUint32(framed[:4], uint32(len(payload))) // #nosec G115 -- len(payload) <= maxCarrierMessageBytes
-	copy(framed[4:], payload)
-
 	l.bufMu.Lock()
 	if l.closed.Load() || l.draining {
 		l.bufMu.Unlock()
@@ -425,6 +420,9 @@ func (l *clientPacketUpLink) SendBatch(ctx context.Context, payload []byte) erro
 			l.bufMu.Unlock()
 			return err
 		}
+		framed := make([]byte, 4+len(payload))
+		binary.BigEndian.PutUint32(framed[:4], uint32(len(payload))) // #nosec G115 -- len(payload) <= maxCarrierMessageBytes
+		copy(framed[4:], payload)
 		l.uplinkID = uplinkID
 		l.macKey = macKey
 		l.initSent = true
@@ -435,7 +433,7 @@ func (l *clientPacketUpLink) SendBatch(ctx context.Context, payload []byte) erro
 		l.ensureWorkersStarted()
 		go func() {
 			defer l.workerWG.Done()
-			err := l.sendFinitePOST(0, gateTok, framed, packetUpPostTimeout, false)
+			err := l.sendFinitePOSTBuf(0, gateTok, nil, framed, packetUpPostTimeout, false)
 			if err == nil {
 				l.markInitDone()
 			}
@@ -477,7 +475,8 @@ func (l *clientPacketUpLink) SendBatch(ctx context.Context, payload []byte) erro
 		l.bufMu.Unlock()
 		return carrier.ErrLinkClosed
 	}
-	l.buf = append(l.buf, framed...)
+	l.buf = binary.BigEndian.AppendUint32(l.buf, uint32(len(payload))) // #nosec G115 -- len(payload) <= maxCarrierMessageBytes
+	l.buf = append(l.buf, payload...)
 	if len(l.buf) >= l.coalesceTarget() {
 		select {
 		case l.fullCh <- struct{}{}:
@@ -503,7 +502,7 @@ func (l *clientPacketUpLink) postWorker() {
 		return
 	}
 	for {
-		chunk, seq, tok, draining, ok := l.popNextChunk()
+		chunkBuf, chunk, seq, tok, draining, ok := l.popNextChunk()
 		if !ok {
 			return
 		}
@@ -513,7 +512,8 @@ func (l *clientPacketUpLink) postWorker() {
 			timeout = packetUpDrainTimeout
 			allowRetry = false
 		}
-		err := l.sendFinitePOST(seq, tok, chunk, timeout, allowRetry)
+		err := l.sendFinitePOSTBuf(seq, tok, chunkBuf, chunk, timeout, allowRetry)
+		chunkBuf.release()
 
 		l.bufMu.Lock()
 		l.inFlight--
@@ -557,25 +557,25 @@ func (l *clientPacketUpLink) coalesceTarget() int {
 	return target
 }
 
-func (l *clientPacketUpLink) popNextChunk() (chunk []byte, seq uint64, tok string, draining bool, ok bool) {
+func (l *clientPacketUpLink) popNextChunk() (chunkBuf *packetUpBuf, chunk []byte, seq uint64, tok string, draining bool, ok bool) {
 	target := l.coalesceTarget()
 	for {
 		l.bufMu.Lock()
 		if l.closed.Load() || l.brokenUp.Load() {
 			l.bufMu.Unlock()
-			return nil, 0, "", false, false
+			return nil, nil, 0, "", false, false
 		}
 		if len(l.buf) == 0 {
 			if l.draining {
 				l.bufMu.Unlock()
-				return nil, 0, "", false, false
+				return nil, nil, 0, "", false, false
 			}
 			l.bufMu.Unlock()
 			select {
 			case <-l.dataCh:
 			case <-l.drainCh:
 			case <-l.doneCh:
-				return nil, 0, "", false, false
+				return nil, nil, 0, "", false, false
 			}
 			continue
 		}
@@ -602,7 +602,7 @@ func (l *clientPacketUpLink) popNextChunk() (chunk []byte, seq uint64, tok strin
 			case <-l.drainCh:
 			case <-l.doneCh:
 				timer.Stop()
-				return nil, 0, "", false, false
+				return nil, nil, 0, "", false, false
 			}
 			timer.Stop()
 			l.bufMu.Lock()
@@ -613,7 +613,7 @@ func (l *clientPacketUpLink) popNextChunk() (chunk []byte, seq uint64, tok strin
 		}
 
 		take := sliceCompleteFrames(l.buf, l.maxEachPost)
-		chunk = make([]byte, take)
+		chunkBuf, chunk = getPacketUpBuf(take)
 		copy(chunk, l.buf[:take])
 		rem := len(l.buf) - take
 		if rem == 0 {
@@ -640,7 +640,7 @@ func (l *clientPacketUpLink) popNextChunk() (chunk []byte, seq uint64, tok strin
 			default:
 			}
 		}
-		return chunk, seq, tok, draining, true
+		return chunkBuf, chunk, seq, tok, draining, true
 	}
 }
 
@@ -669,6 +669,10 @@ func sliceCompleteFrames(buf []byte, maxBytes int) int {
 }
 
 func (l *clientPacketUpLink) sendFinitePOST(seq uint64, tok string, body []byte, timeout time.Duration, allowRetry bool) error {
+	return l.sendFinitePOSTBuf(seq, tok, nil, body, timeout, allowRetry)
+}
+
+func (l *clientPacketUpLink) sendFinitePOSTBuf(seq uint64, tok string, bodyBuf *packetUpBuf, body []byte, timeout time.Duration, allowRetry bool) error {
 	if hook := l.tr.cfg.packetUpDebugPostHook; hook != nil {
 		hook(seq)
 	}
@@ -701,8 +705,11 @@ func (l *clientPacketUpLink) sendFinitePOST(seq uint64, tok string, body []byte,
 				}
 				uc = rolled
 			}
-			req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, l.scheme+"://"+l.tr.cfg.SNI+l.tr.cfg.SplitPath, &cappedChunkReader{data: body, maxChunk: h2MaxWriteChunkBytes})
+			bodyBuf.retain()
+			bodyReader := &cappedChunkReader{data: body, maxChunk: h2MaxWriteChunkBytes, owner: bodyBuf}
+			req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, l.scheme+"://"+l.tr.cfg.SNI+l.tr.cfg.SplitPath, bodyReader)
 			if err != nil {
+				_ = bodyReader.Close()
 				cancel()
 				return err
 			}

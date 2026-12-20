@@ -36,12 +36,84 @@ const (
 
 	h2DefaultInitialWindow = 65535
 	h2MaxFlowControlWindow = (1 << 31) - 1
-	h2WriteBufSize         = 32 << 10
+	h2WriteBufSize         = 64 << 10
 	h2FramerReadBufSize    = 64 << 10
 	h2DefaultPeerMaxStream = 1000
 	h2GoAwayWriteTimeout   = 50 * time.Millisecond
 	h2ClosedStreamTrackCap = 128
+	h2MaxContinuations     = 64
+	h2MaxInfoResponses     = 5
+	h2DataBurstFrames      = 4
 )
+
+var (
+	h2ControlWriteTimeout = 2 * time.Second
+	h2WriteBodyBufPool    = sync.Pool{
+		New: func() any {
+			b := make([]byte, h2MaxDataPayloadBytes)
+			return &b
+		},
+	}
+	chromeRecvChunkPool = sync.Pool{
+		New: func() any {
+			return new([chromeRecvChunkSize]byte)
+		},
+	}
+)
+
+type finiteBytesBody interface {
+	finiteBytes() []byte
+}
+
+// h2ContinuationGuardReader enforces an upper bound on consecutive
+// CONTINUATION frames per header block before http2.Framer decodes them,
+// preventing unbounded 0-byte CONTINUATION floods.
+type h2ContinuationGuardReader struct {
+	r          io.Reader
+	hdr        [9]byte
+	hdrPos     int
+	remPayload uint32
+	contCount  int
+	maxCont    int
+}
+
+func (g *h2ContinuationGuardReader) Read(p []byte) (int, error) {
+	n, err := g.r.Read(p)
+	if n > 0 {
+		b := p[:n]
+		for len(b) > 0 {
+			if g.remPayload > 0 {
+				skip := uint32(len(b)) // #nosec G115 -- len(b) bounded by caller slice
+				if skip > g.remPayload {
+					skip = g.remPayload
+				}
+				g.remPayload -= skip
+				b = b[skip:]
+				continue
+			}
+			need := 9 - g.hdrPos
+			take := min(need, len(b))
+			copy(g.hdr[g.hdrPos:g.hdrPos+take], b[:take])
+			g.hdrPos += take
+			b = b[take:]
+			if g.hdrPos == 9 {
+				frameLen := uint32(g.hdr[0])<<16 | uint32(g.hdr[1])<<8 | uint32(g.hdr[2])
+				frameType := http2.FrameType(g.hdr[3])
+				g.hdrPos = 0
+				g.remPayload = frameLen
+				if frameType == http2.FrameContinuation {
+					g.contCount++
+					if g.contCount > g.maxCont {
+						return 0, http2.ConnectionError(http2.ErrCodeProtocol)
+					}
+				} else {
+					g.contCount = 0
+				}
+			}
+		}
+	}
+	return n, err
+}
 
 var (
 	errH2ConnClosed        = errors.New("xwall h2: client conn is closed")
@@ -108,7 +180,8 @@ type chromeH2Conn struct {
 func newChromeH2Conn(raw net.Conn) (*chromeH2Conn, error) {
 	br := bufio.NewReaderSize(raw, h2FramerReadBufSize)
 	bw := bufio.NewWriterSize(raw, h2WriteBufSize)
-	framer := http2.NewFramer(bw, br)
+	guard := &h2ContinuationGuardReader{r: br, maxCont: h2MaxContinuations}
+	framer := http2.NewFramer(bw, guard)
 	framer.SetReuseFrames()
 	framer.SetMaxReadFrameSize(chromeMaxFrameSize)
 	framer.ReadMetaHeaders = hpack.NewDecoder(chromeHeaderTableSize, nil)
@@ -206,15 +279,18 @@ func (c *chromeH2Conn) withWriteCancel(ctx context.Context, fn func() error) err
 		stop()
 	}
 	if err != nil {
+		closeErr := err
 		if cerr := ctx.Err(); cerr != nil {
 			err = cerr
+			closeErr = errH2ConnClosed
 		} else if hasDL {
 			var ne net.Error
 			if errors.As(err, &ne) && ne.Timeout() {
 				err = context.DeadlineExceeded
+				closeErr = errH2ConnClosed
 			}
 		}
-		c.closeWithErr(err)
+		c.closeWithErr(closeErr)
 		return err
 	}
 	return nil
@@ -311,6 +387,7 @@ func (c *chromeH2Conn) SetDoNotReuse() {
 	}
 	c.mu.Lock()
 	c.doNotReuse = true
+	c.notifyStreamSlotLocked()
 	c.mu.Unlock()
 }
 
@@ -442,11 +519,17 @@ func (c *chromeH2Conn) Ping(ctx context.Context) error {
 
 func (c *chromeH2Conn) RoundTrip(req *http.Request) (*http.Response, error) {
 	ctx := req.Context()
+	hasBody := req.Body != nil && req.Body != http.NoBody
+	bodyOwned := false
+	defer func() {
+		if hasBody && !bodyOwned {
+			_ = req.Body.Close()
+		}
+	}()
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 
-	hasBody := req.Body != nil && req.Body != http.NoBody
 	hdrMeta := prepareRequestHeaders(req)
 
 	// Hold wsem across streamID allocation and HEADERS emission so concurrent
@@ -503,6 +586,7 @@ func (c *chromeH2Conn) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 
 	if hasBody {
+		bodyOwned = true
 		go c.writeRequestBody(ctx, st, req.Body)
 	}
 
@@ -651,7 +735,14 @@ func (c *chromeH2Conn) writeRequestHeadersLocked(streamID uint32, req *http.Requ
 func (c *chromeH2Conn) writeRequestBody(ctx context.Context, st *chromeH2Stream, body io.ReadCloser) {
 	defer st.closeReqBody()
 
-	buf := make([]byte, h2MaxDataPayloadBytes)
+	if fb, ok := body.(finiteBytesBody); ok {
+		c.writeFiniteRequestBody(ctx, st, fb.finiteBytes())
+		return
+	}
+
+	bp := h2WriteBodyBufPool.Get().(*[]byte)
+	defer h2WriteBodyBufPool.Put(bp)
+	buf := *bp
 	sentEnd := false
 
 	for {
@@ -726,6 +817,104 @@ func (c *chromeH2Conn) writeRequestBody(ctx context.Context, st *chromeH2Stream,
 			return
 		}
 	}
+}
+
+func (c *chromeH2Conn) writeFiniteRequestBody(ctx context.Context, st *chromeH2Stream, data []byte) {
+	if len(data) == 0 {
+		skipped, werr := c.writeDataFrame(ctx, st, true, nil)
+		if werr != nil {
+			if ctx.Err() != nil && !c.closed.Load() {
+				c.cancelStreamWithErr(st, http2.ErrCodeCancel, ctx.Err())
+			} else {
+				c.closeWithErr(werr)
+			}
+			return
+		}
+		if !skipped {
+			c.markStreamSideDone(st, false, true)
+		}
+		return
+	}
+
+	off := 0
+	for off < len(data) {
+		if ctx.Err() != nil || c.closed.Load() || st.isReset() {
+			if !c.closed.Load() && !st.isReset() {
+				c.cancelStream(st, http2.ErrCodeCancel)
+			}
+			return
+		}
+		maxChunk := h2MaxDataPayloadBytes
+		if pmf := int(c.peerMaxFrameSize.Load()); pmf > 0 && pmf < maxChunk {
+			maxChunk = pmf
+		}
+		want := min(len(data)-off, maxChunk*h2DataBurstFrames)
+		take, ferr := c.takeSendWindow(ctx, st, want)
+		if ferr != nil {
+			if !c.closed.Load() && !st.isReset() {
+				c.cancelStream(st, http2.ErrCodeCancel)
+			}
+			return
+		}
+		isEOF := off+take == len(data)
+		skipped, werr := c.writeDataBurst(ctx, st, isEOF, data[off:off+take], maxChunk)
+		if werr != nil {
+			if ctx.Err() != nil && !c.closed.Load() {
+				c.cancelStreamWithErr(st, http2.ErrCodeCancel, ctx.Err())
+			} else {
+				c.closeWithErr(werr)
+			}
+			return
+		}
+		if skipped {
+			return
+		}
+		off += take
+	}
+	c.markStreamSideDone(st, false, true)
+}
+
+func (c *chromeH2Conn) writeDataBurst(ctx context.Context, st *chromeH2Stream, endStream bool, data []byte, maxChunk int) (bool, error) {
+	if err := c.acquireWriteLock(ctx); err != nil {
+		if len(data) > 0 {
+			c.fcMu.Lock()
+			c.connSendWin += int64(len(data))
+			st.sendWin += int32(len(data)) // #nosec G115 -- len(data) <= h2DataBurstFrames*h2MaxDataPayloadBytes
+			c.notifyFlowControlLocked()
+			c.fcMu.Unlock()
+		}
+		return false, err
+	}
+	defer c.releaseWriteLock()
+
+	c.fcMu.Lock()
+	aborted := st.sendEndSent || st.resetErr != nil
+	if aborted && len(data) > 0 {
+		c.connSendWin += int64(len(data))
+		c.notifyFlowControlLocked()
+	}
+	c.fcMu.Unlock()
+	if aborted {
+		return true, nil
+	}
+	err := c.withWriteCancel(ctx, func() error {
+		for p := 0; p < len(data); {
+			n := min(len(data)-p, maxChunk)
+			frameEnd := endStream && p+n == len(data)
+			if werr := c.framer.WriteData(st.id, frameEnd, data[p:p+n]); werr != nil {
+				return werr
+			}
+			p += n
+		}
+		if endStream {
+			st.sendEndSent = true
+		}
+		return c.bw.Flush()
+	})
+	if err != nil {
+		return false, err
+	}
+	return false, nil
 }
 
 func (c *chromeH2Conn) takeSendWindow(ctx context.Context, st *chromeH2Stream, want int) (int, error) {
@@ -806,37 +995,51 @@ func (c *chromeH2Conn) writeDataFrame(ctx context.Context, st *chromeH2Stream, e
 	return false, nil
 }
 
-func (c *chromeH2Conn) writeRSTStream(st *chromeH2Stream, code http2.ErrCode) {
-	if err := c.acquireWriteLock(context.Background()); err != nil {
-		return
+func (c *chromeH2Conn) writeControl(fn func() error) error {
+	if c.closed.Load() {
+		return c.closeErr()
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), h2ControlWriteTimeout)
+	defer cancel()
+	if err := c.acquireWriteLock(ctx); err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			c.closeWithErr(err)
+		}
+		return err
 	}
 	defer c.releaseWriteLock()
-	if c.closed.Load() || st.rstSent {
-		return
+	if c.closed.Load() {
+		return c.closeErr()
 	}
-	st.sendEndSent = true
-	st.rstSent = true
-	c.recordLocalReset(st.id)
-	if err := c.framer.WriteRSTStream(st.id, code); err == nil {
-		_ = c.bw.Flush()
-	}
+	return c.withWriteCancel(ctx, fn)
+}
+
+func (c *chromeH2Conn) writeRSTStream(st *chromeH2Stream, code http2.ErrCode) {
+	_ = c.writeControl(func() error {
+		if st.rstSent {
+			return nil
+		}
+		st.sendEndSent = true
+		st.rstSent = true
+		c.recordLocalReset(st.id)
+		if err := c.framer.WriteRSTStream(st.id, code); err != nil {
+			return err
+		}
+		return c.bw.Flush()
+	})
 }
 
 func (c *chromeH2Conn) writeRSTStreamID(streamID uint32, code http2.ErrCode) {
 	if streamID == 0 || c.closed.Load() {
 		return
 	}
-	if err := c.acquireWriteLock(context.Background()); err != nil {
-		return
-	}
-	defer c.releaseWriteLock()
-	if c.closed.Load() {
-		return
-	}
-	c.recordLocalReset(streamID)
-	if err := c.framer.WriteRSTStream(streamID, code); err == nil {
-		_ = c.bw.Flush()
-	}
+	_ = c.writeControl(func() error {
+		c.recordLocalReset(streamID)
+		if err := c.framer.WriteRSTStream(streamID, code); err != nil {
+			return err
+		}
+		return c.bw.Flush()
+	})
 }
 
 func (c *chromeH2Conn) writeGoAway(code http2.ErrCode) {
@@ -906,30 +1109,19 @@ func (c *chromeH2Conn) creditRecvWindow(streamID uint32, streamInc uint32, connD
 	if streamInc == 0 && connInc == 0 {
 		return
 	}
-	if c.closed.Load() {
-		return
-	}
-	if err := c.acquireWriteLock(context.Background()); err != nil {
-		return
-	}
-	defer c.releaseWriteLock()
-	if c.closed.Load() {
-		return
-	}
-	var err error
-	if connInc > 0 {
-		err = c.framer.WriteWindowUpdate(0, connInc)
-	}
-	if err == nil && streamInc > 0 && streamID > 0 {
-		err = c.framer.WriteWindowUpdate(streamID, streamInc)
-	}
-	if err == nil {
-		err = c.bw.Flush()
-	}
-	if err != nil {
-		// Defer conn close out of wsem lock.
-		go c.closeWithErr(err)
-	}
+	_ = c.writeControl(func() error {
+		if connInc > 0 {
+			if err := c.framer.WriteWindowUpdate(0, connInc); err != nil {
+				return err
+			}
+		}
+		if streamInc > 0 && streamID > 0 {
+			if err := c.framer.WriteWindowUpdate(streamID, streamInc); err != nil {
+				return err
+			}
+		}
+		return c.bw.Flush()
+	})
 }
 
 func (c *chromeH2Conn) getStream(streamID uint32) *chromeH2Stream {
@@ -1129,18 +1321,15 @@ func (c *chromeH2Conn) handleSettings(f *http2.SettingsFrame) error {
 		c.mu.Unlock()
 	}
 
-	if err := c.acquireWriteLock(context.Background()); err != nil {
-		return err
-	}
-	if hasTableSize {
-		c.hpackEnc.SetMaxDynamicTableSizeLimit(tableSize)
-	}
-	werr := c.framer.WriteSettingsAck()
-	if werr == nil {
-		werr = c.bw.Flush()
-	}
-	c.releaseWriteLock()
-	return werr
+	return c.writeControl(func() error {
+		if hasTableSize {
+			c.hpackEnc.SetMaxDynamicTableSizeLimit(tableSize)
+		}
+		if werr := c.framer.WriteSettingsAck(); werr != nil {
+			return werr
+		}
+		return c.bw.Flush()
+	})
 }
 
 func (c *chromeH2Conn) handleWindowUpdate(f *http2.WindowUpdateFrame) error {
@@ -1200,15 +1389,12 @@ func (c *chromeH2Conn) handlePing(f *http2.PingFrame) error {
 		c.pingMu.Unlock()
 		return nil
 	}
-	if err := c.acquireWriteLock(context.Background()); err != nil {
-		return err
-	}
-	err := c.framer.WritePing(true, f.Data)
-	if err == nil {
-		err = c.bw.Flush()
-	}
-	c.releaseWriteLock()
-	return err
+	return c.writeControl(func() error {
+		if err := c.framer.WritePing(true, f.Data); err != nil {
+			return err
+		}
+		return c.bw.Flush()
+	})
 }
 
 func hasLeadingOrTrailingOWS(v string) bool {
@@ -1339,6 +1525,11 @@ func (c *chromeH2Conn) handleHeaders(f *http2.MetaHeadersFrame) error {
 			c.cancelStream(st, http2.ErrCodeProtocol)
 			return nil
 		}
+		st.infoHeaders++
+		if st.infoHeaders > h2MaxInfoResponses {
+			c.cancelStream(st, http2.ErrCodeProtocol)
+			return nil
+		}
 		// Ignore 1xx informational headers (other than 101) and wait for final headers.
 		return nil
 	}
@@ -1360,11 +1551,11 @@ func (c *chromeH2Conn) handleHeaders(f *http2.MetaHeadersFrame) error {
 		contentLen = n
 	}
 
+	st.forbidBody = st.reqMethod == http.MethodHead ||
+		code == http.StatusNoContent ||
+		code == http.StatusNotModified
 	st.expectedContentLen = contentLen
-	st.checkContentLen = contentLen >= 0 &&
-		st.reqMethod != http.MethodHead &&
-		code != http.StatusNoContent &&
-		code != http.StatusNotModified
+	st.checkContentLen = contentLen >= 0 && !st.forbidBody
 
 	resp := &http.Response{
 		Status:        fmt.Sprintf("%d %s", code, http.StatusText(code)),
@@ -1528,12 +1719,18 @@ const (
 
 const chromeRecvChunkSize = 16 * 1024
 
+type recvChunk struct {
+	buf *[chromeRecvChunkSize]byte
+	n   int
+}
+
 type chromeH2Stream struct {
-	conn      *chromeH2Conn
-	id        uint32
-	reqCtx    context.Context
-	reqMethod string
-	reqBod    io.ReadCloser
+	conn          *chromeH2Conn
+	id            uint32
+	reqCtx        context.Context
+	reqMethod     string
+	reqBod        io.ReadCloser
+	reqBodyFinite bool
 
 	reqBodyCloseOnce sync.Once
 	ctxStopMu        sync.Mutex
@@ -1554,6 +1751,8 @@ type chromeH2Stream struct {
 	// Owned by readLoop:
 	expectedContentLen int64
 	checkContentLen    bool
+	forbidBody         bool
+	infoHeaders        uint8
 	recvBytes          int64
 
 	hasHeaders   atomic.Bool
@@ -1564,7 +1763,7 @@ type chromeH2Stream struct {
 	headerErr    error
 
 	rbMu          sync.Mutex
-	recvChunks    [][]byte
+	recvChunks    []recvChunk
 	recvHeadOff   int
 	recvBufBytes  int32
 	recvEOF       bool
@@ -1578,12 +1777,14 @@ type chromeH2Stream struct {
 }
 
 func newChromeH2Stream(reqCtx context.Context, conn *chromeH2Conn, id uint32, initSendWin int32, reqMethod string, reqBody io.ReadCloser) *chromeH2Stream {
+	_, reqBodyFinite := reqBody.(finiteBytesBody)
 	st := &chromeH2Stream{
 		conn:               conn,
 		id:                 id,
 		reqCtx:             reqCtx,
 		reqMethod:          reqMethod,
 		reqBod:             reqBody,
+		reqBodyFinite:      reqBodyFinite,
 		sendWin:            initSendWin,
 		expectedContentLen: -1,
 		headersReady:       make(chan struct{}),
@@ -1676,6 +1877,10 @@ func (s *chromeH2Stream) acceptRecvData(flowLen int32, data []byte) recvDataResu
 			return recvDataFlowControlError
 		}
 	}
+	if s.forbidBody && len(data) > 0 {
+		s.rbMu.Unlock()
+		return recvDataContentLengthExcess
+	}
 	s.recvBytes += int64(len(data))
 	if s.checkContentLen && s.recvBytes > s.expectedContentLen {
 		s.rbMu.Unlock()
@@ -1684,14 +1889,15 @@ func (s *chromeH2Stream) acceptRecvData(flowLen int32, data []byte) recvDataResu
 	if len(data) > 0 {
 		origLen := len(data)
 		for len(data) > 0 {
-			if len(s.recvChunks) == 0 || len(s.recvChunks[len(s.recvChunks)-1]) == cap(s.recvChunks[len(s.recvChunks)-1]) {
-				s.recvChunks = append(s.recvChunks, make([]byte, 0, chromeRecvChunkSize))
+			if len(s.recvChunks) == 0 || s.recvChunks[len(s.recvChunks)-1].n == chromeRecvChunkSize {
+				bp := chromeRecvChunkPool.Get().(*[chromeRecvChunkSize]byte)
+				s.recvChunks = append(s.recvChunks, recvChunk{buf: bp})
 			}
-			tailIdx := len(s.recvChunks) - 1
-			tail := s.recvChunks[tailIdx]
-			avail := cap(tail) - len(tail)
+			tail := &s.recvChunks[len(s.recvChunks)-1]
+			avail := chromeRecvChunkSize - tail.n
 			n := min(avail, len(data))
-			s.recvChunks[tailIdx] = append(tail, data[:n]...)
+			copy(tail.buf[tail.n:tail.n+n], data[:n])
+			tail.n += n
 			data = data[n:]
 		}
 		s.recvBufBytes += int32(origLen) // #nosec G115 -- bounded by 6 MiB flow control window
@@ -1699,6 +1905,18 @@ func (s *chromeH2Stream) acceptRecvData(flowLen int32, data []byte) recvDataResu
 	}
 	s.rbMu.Unlock()
 	return recvDataOK
+}
+
+func (s *chromeH2Stream) releaseRecvChunksLocked() {
+	for i := range s.recvChunks {
+		if s.recvChunks[i].buf != nil {
+			chromeRecvChunkPool.Put(s.recvChunks[i].buf)
+			s.recvChunks[i] = recvChunk{}
+		}
+	}
+	s.recvChunks = nil
+	s.recvHeadOff = 0
+	s.recvBufBytes = 0
 }
 
 func (s *chromeH2Stream) creditPad(padLen int32) uint32 {
@@ -1731,7 +1949,9 @@ func (s *chromeH2Stream) cancelSend(err error) {
 	}
 	s.conn.notifyFlowControlLocked()
 	s.conn.fcMu.Unlock()
-	s.closeReqBody()
+	if !s.reqBodyFinite {
+		s.closeReqBody()
+	}
 }
 
 func (s *chromeH2Stream) markRecvEOF() {
@@ -1775,17 +1995,16 @@ func (s *chromeH2Stream) fail(err error) {
 		// chunks and EOF intact even if the upload or connection later fails.
 		s.rbMu.Unlock()
 		s.stopCtxWatcher()
-		s.closeReqBody()
+		if !s.reqBodyFinite {
+			s.closeReqBody()
+		}
 		return
 	}
 	if s.recvErr == nil {
 		s.recvErr = err
 	}
 	unread := s.recvBufBytes
-	clear(s.recvChunks)
-	s.recvChunks = nil
-	s.recvHeadOff = 0
-	s.recvBufBytes = 0
+	s.releaseRecvChunksLocked()
 	s.closeReadNotifyLocked()
 	s.rbMu.Unlock()
 
@@ -1793,7 +2012,9 @@ func (s *chromeH2Stream) fail(err error) {
 	if unread > 0 {
 		s.conn.creditRecvWindow(0, 0, unread)
 	}
-	s.closeReqBody()
+	if !s.reqBodyFinite {
+		s.closeReqBody()
+	}
 }
 
 func (s *chromeH2Stream) Read(p []byte) (int, error) {
@@ -1808,18 +2029,19 @@ func (s *chromeH2Stream) Read(p []byte) (int, error) {
 				s.rbMu.Unlock()
 				return 0, err
 			}
-			head := s.recvChunks[0][s.recvHeadOff:]
+			head := s.recvChunks[0].buf[s.recvHeadOff:s.recvChunks[0].n]
 			n := copy(p, head)
 			s.recvHeadOff += n
 			s.recvBufBytes -= int32(n) // #nosec G115 -- n <= len(head) <= chromeRecvChunkSize
-			if s.recvHeadOff == len(s.recvChunks[0]) {
-				s.recvChunks[0] = nil
+			if s.recvHeadOff == s.recvChunks[0].n {
+				chromeRecvChunkPool.Put(s.recvChunks[0].buf)
+				s.recvChunks[0] = recvChunk{}
 				s.recvChunks = s.recvChunks[1:]
 				s.recvHeadOff = 0
 				if len(s.recvChunks) == 0 {
 					s.recvChunks = nil
 				} else if cap(s.recvChunks) > 64 && len(s.recvChunks)*2 < cap(s.recvChunks) {
-					compacted := make([][]byte, len(s.recvChunks))
+					compacted := make([]recvChunk, len(s.recvChunks))
 					copy(compacted, s.recvChunks)
 					s.recvChunks = compacted
 				}
@@ -1881,10 +2103,7 @@ func (s *chromeH2Stream) Close() error {
 	}
 	s.recvClosed = true
 	unread := s.recvBufBytes
-	clear(s.recvChunks)
-	s.recvChunks = nil
-	s.recvHeadOff = 0
-	s.recvBufBytes = 0
+	s.releaseRecvChunksLocked()
 	needRST := !s.recvEOF && s.recvErr == nil
 	s.closeReadNotifyLocked()
 	s.rbMu.Unlock()

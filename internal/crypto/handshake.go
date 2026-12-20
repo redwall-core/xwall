@@ -627,6 +627,11 @@ type UserCredential struct {
 	xmineUserID  [XMineUserIDLen]byte
 }
 
+func (c *UserCredential) clearSecrets() {
+	clear(c.PSK[:])
+	clear(c.xmineGateKey[:])
+}
+
 // PeerInfo contains authenticated session and key material for a validated Link.
 type PeerInfo struct {
 	UserName    string
@@ -1137,10 +1142,10 @@ func (s *ServerContext) AcceptClientInitWithPendingTTL(pkt []byte, now time.Time
 	s.usersMu.RUnlock()
 	defer func() {
 		for i := range stackCands {
-			clear(stackCands[i].PSK[:])
+			stackCands[i].clearSecrets()
 		}
 		for i := range candidates {
-			clear(candidates[i].PSK[:])
+			candidates[i].clearSecrets()
 		}
 	}()
 
@@ -1163,18 +1168,18 @@ func (s *ServerContext) AcceptClientInitWithPendingTTL(pkt []byte, now time.Time
 		hsKey, kerr := deriveKey(sharedStatic, cand.PSK[:], hkdfInfoHS)
 		if kerr != nil {
 			for j := range candidates {
-				clear(candidates[j].PSK[:])
+				candidates[j].clearSecrets()
 			}
-			clear(matched.PSK[:])
+			matched.clearSecrets()
 			return nil, nil, kerr
 		}
 		aead, aerr := chacha20poly1305.New(hsKey[:])
 		clear(hsKey[:])
 		if aerr != nil {
 			for j := range candidates {
-				clear(candidates[j].PSK[:])
+				candidates[j].clearSecrets()
 			}
-			clear(matched.PSK[:])
+			matched.clearSecrets()
 			return nil, nil, fmt.Errorf("handshake aead: %w", aerr)
 		}
 		if _, oerr := aead.Open(plain[:0], clientNonce[:NonceLen], authBox, hdrHash[:]); oerr == nil {
@@ -1184,9 +1189,9 @@ func (s *ServerContext) AcceptClientInitWithPendingTTL(pkt []byte, now time.Time
 		}
 	}
 	for i := range candidates {
-		clear(candidates[i].PSK[:])
+		candidates[i].clearSecrets()
 	}
-	defer clear(matched.PSK[:])
+	defer matched.clearSecrets()
 	if !matchedOK {
 		return nil, nil, fmt.Errorf("%w: credential mismatch", ErrHandshakeAuth)
 	}

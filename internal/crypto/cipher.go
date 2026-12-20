@@ -198,7 +198,7 @@ func (s *Sealer) Seal(dst, plaintext, aad []byte) ([]byte, error) {
 	if s.cleared || s.aead == nil || seq == 0 {
 		return nil, ErrNonceExhausted
 	}
-	if lim := s.maxRecords.Load(); lim > 0 && seq > lim {
+	if lim := s.maxRecords.Load(); lim > 0 && seq >= lim {
 		return nil, ErrRecordLimitReached
 	}
 	// Bytes 0..4 remain zero; only the big-endian sequence counter changes per envelope.
@@ -301,7 +301,7 @@ func (o *Opener) Open(dst, ciphertext, aad []byte) ([]byte, error) {
 	if o.cleared || o.aead == nil || o.next == 0 {
 		return nil, ErrNonceExhausted
 	}
-	if o.maxRecords > 0 && o.next > o.maxRecords {
+	if o.maxRecords > 0 && o.next >= o.maxRecords {
 		return nil, ErrRecordLimitReached
 	}
 	binary.BigEndian.PutUint64(o.nonce[4:12], o.next)

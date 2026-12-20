@@ -61,7 +61,9 @@ func TestSSRFExpandedIANARangesAndDNSRebinding(t *testing.T) {
 		"8.8.8.8",
 		"1.1.1.1",
 		"2606:4700:4700::1111",
-		"::ffff:8.8.8.8",
+	}
+	if !isBlockedTargetAddr(netip.MustParseAddr("::ffff:8.8.8.8"), nil) {
+		t.Fatal("isBlockedTargetAddr(\"::ffff:8.8.8.8\") = false, want true")
 	}
 	for _, raw := range allowedAddrs {
 		addr, err := netip.ParseAddr(raw)

@@ -197,6 +197,10 @@ func (t *ClientTransport) DialLink(ctx context.Context, _ carrier.Direction) (ca
 		_ = conn.Close()
 		return nil, fmt.Errorf("%w: server disconnected during login", carrier.ErrPermanent)
 	}
+	if pktID == 0x02 || pktID == 0x03 {
+		_ = conn.Close()
+		return nil, fmt.Errorf("%w: %w: server responded with offline-mode login packet 0x%02x", carrier.ErrPermanent, ErrMalformedPacket, pktID)
+	}
 	if pktID != mcPktEncryptionRequest {
 		_ = conn.Close()
 		return nil, fmt.Errorf("%w: unexpected login packet id 0x%02x", ErrMalformedPacket, pktID)
@@ -383,10 +387,11 @@ func (t *ClientTransport) resolveEndpoint(ctx context.Context) (dialAddr, hsHost
 			cancel()
 			if srvErr == nil && len(addrs) > 0 && addrs[0].Port > 0 {
 				target := strings.TrimSuffix(addrs[0].Target, ".")
-				if err := validateSRVTarget(ctx, target, addrs[0].Port, t.cfg.AllowPrivateTargets); err != nil {
-					return "", "", 0, err
+				resolvedHost, verr := resolveAndValidateSRVTarget(ctx, target, addrs[0].Port, t.cfg.AllowPrivateTargets)
+				if verr != nil {
+					return "", "", 0, verr
 				}
-				dialAddr = net.JoinHostPort(target, strconv.Itoa(int(addrs[0].Port)))
+				dialAddr = net.JoinHostPort(resolvedHost, strconv.Itoa(int(addrs[0].Port)))
 				hsPort = addrs[0].Port
 			}
 		}
@@ -397,47 +402,62 @@ func (t *ClientTransport) resolveEndpoint(ctx context.Context) (dialAddr, hsHost
 	return dialAddr, hsHost, hsPort, nil
 }
 
+var srvCGNATPrefix = netip.MustParsePrefix("100.64.0.0/10")
+
 // validateSRVTarget validates a DNS SRV target host and port, rejecting
-// malformed hosts and loopback/private/link-local targets unless allowed.
+// malformed hosts, DNS failures, and loopback/private/link-local/CGNAT targets
+// unless allowPrivate is true.
 func validateSRVTarget(ctx context.Context, target string, port uint16, allowPrivate bool) error {
+	_, err := resolveAndValidateSRVTarget(ctx, target, port, allowPrivate)
+	return err
+}
+
+// resolveAndValidateSRVTarget validates a DNS SRV target and returns the
+// already-validated IP literal to dial (eliminating DNS rebinding TOCTOU).
+func resolveAndValidateSRVTarget(ctx context.Context, target string, port uint16, allowPrivate bool) (string, error) {
 	if target == "" || len(target) > 255 || port == 0 || !utf8.ValidString(target) {
-		return fmt.Errorf("%w: invalid SRV target %q:%d", carrier.ErrPermanent, target, port)
+		return "", fmt.Errorf("%w: invalid SRV target %q:%d", carrier.ErrPermanent, target, port)
 	}
 	for _, r := range target {
 		if unicode.IsControl(r) || r == ' ' || r == '/' || r == '\\' {
-			return fmt.Errorf("%w: invalid SRV target %q", carrier.ErrPermanent, target)
+			return "", fmt.Errorf("%w: invalid SRV target %q", carrier.ErrPermanent, target)
 		}
 	}
 	if allowPrivate {
-		return nil
+		return target, nil
 	}
 	lower := strings.ToLower(target)
 	if lower == "localhost" || strings.HasSuffix(lower, ".localhost") {
-		return fmt.Errorf("%w: SRV target %q points to localhost", carrier.ErrPermanent, target)
+		return "", fmt.Errorf("%w: SRV target %q points to localhost", carrier.ErrPermanent, target)
 	}
 	if ip, err := netip.ParseAddr(strings.Trim(target, "[]")); err == nil {
 		if isBlockedSRVAddr(ip) {
-			return fmt.Errorf("%w: SRV target %q points to private/loopback IP", carrier.ErrPermanent, target)
+			return "", fmt.Errorf("%w: SRV target %q points to private/loopback/CGNAT IP", carrier.ErrPermanent, target)
 		}
-		return nil
+		return ip.Unmap().String(), nil
 	}
 	resCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	ips, err := net.DefaultResolver.LookupNetIP(resCtx, "ip", target)
 	cancel()
-	if err == nil {
-		for _, ip := range ips {
-			if isBlockedSRVAddr(ip) {
-				return fmt.Errorf("%w: SRV target %q resolves to private/loopback IP", carrier.ErrPermanent, target)
-			}
+	if err != nil || len(ips) == 0 {
+		return "", fmt.Errorf("%w: SRV target %q failed DNS resolution: %w", carrier.ErrPermanent, target, err)
+	}
+	for _, ip := range ips {
+		if isBlockedSRVAddr(ip) {
+			return "", fmt.Errorf("%w: SRV target %q resolves to private/loopback/CGNAT IP", carrier.ErrPermanent, target)
 		}
 	}
-	return nil
+	return ips[0].Unmap().String(), nil
 }
 
 func isBlockedSRVAddr(ip netip.Addr) bool {
+	if !ip.IsValid() || ip.Is4In6() {
+		return true
+	}
 	ip = ip.Unmap()
-	return !ip.IsValid() || ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() ||
-		ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast()
+	return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() ||
+		ip.IsLinkLocalMulticast() || ip.IsInterfaceLocalMulticast() ||
+		ip.IsUnspecified() || ip.IsMulticast() || srvCGNATPrefix.Contains(ip)
 }
 
 func (t *ClientTransport) dialTCP(ctx context.Context, addr string) (net.Conn, error) {

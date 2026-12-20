@@ -307,7 +307,7 @@ func wrapSafeCustomDial(customDial dialContextFunc, blocked blockedTargets) dial
 		}
 		var targetAddrs []string
 		if ip, perr := netip.ParseAddr(host); perr == nil {
-			if isBlockedTargetAddr(ip.Unmap(), blocked.addrs) {
+			if isBlockedTargetAddr(ip, blocked.addrs) {
 				return nil, ErrBlockedTarget
 			}
 			targetAddrs = []string{address}
@@ -317,7 +317,7 @@ func wrapSafeCustomDial(customDial dialContextFunc, blocked blockedTargets) dial
 				return nil, ErrBlockedTarget
 			}
 			for _, ip := range ips {
-				if isBlockedTargetAddr(ip.Unmap(), blocked.addrs) {
+				if isBlockedTargetAddr(ip, blocked.addrs) {
 					return nil, ErrBlockedTarget
 				}
 			}
@@ -359,7 +359,7 @@ func wrapSafeCustomDial(customDial dialContextFunc, blocked blockedTargets) dial
 			return nil, ErrBlockedTarget
 		}
 		rip, perr := netip.ParseAddr(rhost)
-		if perr != nil || isBlockedTargetAddr(rip.Unmap(), blocked.addrs) {
+		if perr != nil || isBlockedTargetAddr(rip, blocked.addrs) {
 			_ = conn.Close()
 			return nil, ErrBlockedTarget
 		}
@@ -423,10 +423,10 @@ func isDisallowedTargetHost(host string, blocked blockedTargets) bool {
 	if blocked.host != "" && lower == blocked.host {
 		return true
 	}
-	if addr, err := netip.ParseAddr(host); err == nil {
+	if addr, err := netip.ParseAddr(lower); err == nil {
 		return isBlockedTargetAddr(addr, blocked.addrs)
 	}
-	if ip := net.ParseIP(host); ip != nil {
+	if ip := net.ParseIP(lower); ip != nil {
 		return isBlockedTargetIP(ip, blocked.addrs)
 	}
 	return false
@@ -436,6 +436,9 @@ func isBlockedTargetIP(ip net.IP, extraBlocked map[netip.Addr]struct{}) bool {
 	if ip == nil {
 		return true
 	}
+	if ip4 := ip.To4(); ip4 != nil {
+		ip = ip4
+	}
 	addr, ok := netip.AddrFromSlice(ip)
 	if !ok {
 		return true
@@ -444,7 +447,7 @@ func isBlockedTargetIP(ip net.IP, extraBlocked map[netip.Addr]struct{}) bool {
 }
 
 func isBlockedTargetAddr(addr netip.Addr, extraBlocked map[netip.Addr]struct{}) bool {
-	if addr.Zone() != "" {
+	if addr.Zone() != "" || addr.Is4In6() {
 		return true
 	}
 	addr = addr.Unmap()
@@ -819,6 +822,19 @@ func resolveUDPPacketFast(
 }
 
 func resolveAndCheckUDPHost(ctx context.Context, host string, hasV4, hasV6, allowPrivate bool, blockedAddrs map[netip.Addr]struct{}) (netip.Addr, error) {
+	if lit, perr := netip.ParseAddr(strings.TrimSuffix(strings.TrimSpace(host), ".")); perr == nil {
+		if !allowPrivate && isBlockedTargetAddr(lit, blockedAddrs) {
+			return netip.Addr{}, ErrBlockedTarget
+		}
+		u := lit.Unmap()
+		if u.Is4() && hasV4 {
+			return u, nil
+		}
+		if u.Is6() && hasV6 {
+			return u, nil
+		}
+		return netip.Addr{}, ErrBlockedTarget
+	}
 	rctx, cancel := context.WithTimeout(ctx, udpResolveTimeout)
 	defer cancel()
 	network := "ip"
@@ -833,13 +849,13 @@ func resolveAndCheckUDPHost(ctx context.Context, host string, hasV4, hasV6, allo
 	}
 	var chosenV4, chosenV6 netip.Addr
 	for _, a := range addrs {
-		u := a.Unmap()
-		if !u.IsValid() {
+		if !a.IsValid() {
 			continue
 		}
-		if !allowPrivate && isBlockedTargetAddr(u, blockedAddrs) {
+		if !allowPrivate && isBlockedTargetAddr(a, blockedAddrs) {
 			return netip.Addr{}, ErrBlockedTarget
 		}
+		u := a.Unmap()
 		if u.Is4() {
 			if hasV4 && !chosenV4.IsValid() {
 				chosenV4 = u

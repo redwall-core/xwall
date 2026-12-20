@@ -45,6 +45,11 @@ type packetUpInitHandoff struct {
 	releaseConfirm func()
 }
 
+type serverChunk struct {
+	buf  *packetUpBuf
+	data []byte
+}
+
 // packetUpServerLink implements carrier.Link for server-side h2_mode="packet-up":
 // a long-lived HTTP GET downlink paired with bounded finite POST uplink chunks
 // authenticated by per-link HMAC-SHA384 tokens and reordered in strict sequence.
@@ -62,14 +67,15 @@ type packetUpServerLink struct {
 	writeActive   bool
 	writeEpoch    atomic.Uint64
 
-	rmu      sync.Mutex
-	curChunk []byte
+	rmu         sync.Mutex
+	curChunkBuf *packetUpBuf
+	curChunk    []byte
 
 	mu              sync.Mutex
 	macKey          [crypto.PacketUpMACKeyLen]byte
 	nextSeq         uint64
-	pending         map[uint64][]byte
-	readyChunks     [][]byte
+	pending         map[uint64]serverChunk
+	readyChunks     []serverChunk
 	bufferedBytes   int
 	maxReorderBytes int
 	readyCh         chan struct{}
@@ -101,7 +107,7 @@ func newPacketUpServerLink(srv *Server, id uint32, maxBatch int, uplinkID [crypt
 		uplinkID:        uplinkID,
 		macKey:          macKey,
 		nextSeq:         initialNextSeq,
-		pending:         make(map[uint64][]byte),
+		pending:         make(map[uint64]serverChunk),
 		maxReorderBytes: maxReorder,
 		readyCh:         make(chan struct{}, 1),
 		doneCh:          make(chan struct{}),
@@ -130,6 +136,10 @@ func (l *packetUpServerLink) verifyChunkMAC(seq uint64, tag [crypto.GateMACLen]b
 }
 
 func (l *packetUpServerLink) deliverChunk(seq uint64, body []byte) chunkDeliverResult {
+	return l.deliverChunkPooled(seq, serverChunk{data: body})
+}
+
+func (l *packetUpServerLink) deliverChunkPooled(seq uint64, chunk serverChunk) chunkDeliverResult {
 	l.mu.Lock()
 	if l.closed.Load() {
 		l.mu.Unlock()
@@ -143,14 +153,14 @@ func (l *packetUpServerLink) deliverChunk(seq uint64, body []byte) chunkDeliverR
 		l.mu.Unlock()
 		return chunkDuplicate
 	}
-	if seq-l.nextSeq >= packetUpReorderWindow || l.bufferedBytes+len(body) > l.maxReorderBytes {
+	if seq-l.nextSeq >= packetUpReorderWindow || l.bufferedBytes+len(chunk.data) > l.maxReorderBytes {
 		l.mu.Unlock()
 		_ = l.Close()
 		return chunkOverflow
 	}
-	l.bufferedBytes += len(body)
+	l.bufferedBytes += len(chunk.data)
 	if seq == l.nextSeq {
-		l.readyChunks = append(l.readyChunks, body)
+		l.readyChunks = append(l.readyChunks, chunk)
 		l.nextSeq++
 		for {
 			next, ok := l.pending[l.nextSeq]
@@ -168,22 +178,22 @@ func (l *packetUpServerLink) deliverChunk(seq uint64, body []byte) chunkDeliverR
 		}
 		return chunkDelivered
 	}
-	l.pending[seq] = body
+	l.pending[seq] = chunk
 	l.mu.Unlock()
 	return chunkDelivered
 }
 
-func (l *packetUpServerLink) popReadyChunk(ctx context.Context) ([]byte, error) {
+func (l *packetUpServerLink) popReadyChunk(ctx context.Context) (serverChunk, error) {
 	for {
 		l.mu.Lock()
 		if len(l.readyChunks) > 0 {
 			chunk := l.readyChunks[0]
-			l.readyChunks[0] = nil
+			l.readyChunks[0] = serverChunk{}
 			l.readyChunks = l.readyChunks[1:]
 			if len(l.readyChunks) == 0 {
 				l.readyChunks = nil
 			}
-			l.bufferedBytes -= len(chunk)
+			l.bufferedBytes -= len(chunk.data)
 			if l.bufferedBytes < 0 {
 				l.bufferedBytes = 0
 			}
@@ -192,18 +202,24 @@ func (l *packetUpServerLink) popReadyChunk(ctx context.Context) ([]byte, error) 
 		}
 		if l.closed.Load() {
 			l.mu.Unlock()
-			return nil, carrier.ErrLinkClosed
+			return serverChunk{}, carrier.ErrLinkClosed
 		}
 		l.mu.Unlock()
 
 		select {
 		case <-l.readyCh:
 		case <-l.doneCh:
-			return nil, carrier.ErrLinkClosed
+			return serverChunk{}, carrier.ErrLinkClosed
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			return serverChunk{}, ctx.Err()
 		}
 	}
+}
+
+func (l *packetUpServerLink) releaseCurChunkLocked() {
+	putPacketUpBuf(l.curChunkBuf)
+	l.curChunkBuf = nil
+	l.curChunk = nil
 }
 
 func (l *packetUpServerLink) RecvBatch(ctx context.Context, dst []byte) (int, error) {
@@ -216,28 +232,31 @@ func (l *packetUpServerLink) RecvBatch(ctx context.Context, dst []byte) (int, er
 	l.rmu.Lock()
 	defer l.rmu.Unlock()
 	if l.closed.Load() {
+		l.releaseCurChunkLocked()
 		return 0, carrier.ErrLinkClosed
 	}
 	for len(l.curChunk) == 0 {
+		l.releaseCurChunkLocked()
 		chunk, err := l.popReadyChunk(ctx)
 		if err != nil {
 			return 0, err
 		}
-		l.curChunk = chunk
+		l.curChunkBuf = chunk.buf
+		l.curChunk = chunk.data
 	}
 	if len(l.curChunk) < 4 {
-		l.curChunk = nil
+		l.releaseCurChunkLocked()
 		_ = l.Close()
 		return 0, io.ErrUnexpectedEOF
 	}
 	msgLen := binary.BigEndian.Uint32(l.curChunk[:4])
 	if msgLen > maxCarrierMessageBytes {
-		l.curChunk = nil
+		l.releaseCurChunkLocked()
 		_ = l.Close()
 		return 0, ErrMessageTooLarge
 	}
 	if int(msgLen) > len(l.curChunk)-4 {
-		l.curChunk = nil
+		l.releaseCurChunkLocked()
 		_ = l.Close()
 		return 0, io.ErrUnexpectedEOF
 	}
@@ -245,11 +264,11 @@ func (l *packetUpServerLink) RecvBatch(ctx context.Context, dst []byte) (int, er
 		return 0, fmt.Errorf("%w: need %d, have %d", carrier.ErrShortBuffer, msgLen, len(dst))
 	}
 	payload := l.curChunk[4 : 4+msgLen]
+	copy(dst[:msgLen], payload)
 	l.curChunk = l.curChunk[4+msgLen:]
 	if len(l.curChunk) == 0 {
-		l.curChunk = nil
+		l.releaseCurChunkLocked()
 	}
-	copy(dst[:msgLen], payload)
 	return int(msgLen), nil
 }
 
@@ -334,6 +353,12 @@ func (l *packetUpServerLink) Close() error {
 
 		l.mu.Lock()
 		clear(l.macKey[:])
+		for _, ch := range l.pending {
+			putPacketUpBuf(ch.buf)
+		}
+		for _, ch := range l.readyChunks {
+			putPacketUpBuf(ch.buf)
+		}
 		l.pending = nil
 		l.readyChunks = nil
 		l.bufferedBytes = 0
@@ -408,15 +433,26 @@ func (s *Server) closeAllPacketUpLinks() {
 	}
 }
 
+func (s *Server) serveRateLimitedDecoy(w http.ResponseWriter, r *http.Request, forceClose bool) {
+	if !s.allowPreGate(r) {
+		if forceClose && r.ProtoMajor == 1 {
+			w.Header().Set("Connection", "close")
+		}
+		writeDefault404(w, s.cfg.TLSCert == "")
+		return
+	}
+	s.serveDecoyNoBodyDrain(w, r, forceClose)
+}
+
 func (s *Server) handlePacketUpChunkPOST(w http.ResponseWriter, r *http.Request, tok string) {
 	uplinkID, seq, tag, ok := crypto.ParsePacketUpToken(tok)
 	if !ok || seq == 0 {
-		s.serveDecoyNoBodyDrain(w, r, true)
+		s.serveRateLimitedDecoy(w, r, true)
 		return
 	}
 	lnk := s.lookupPacketUpLink(uplinkID)
 	if lnk == nil || !lnk.verifyChunkMAC(seq, tag) {
-		s.serveDecoyNoBodyDrain(w, r, true)
+		s.serveRateLimitedDecoy(w, r, true)
 		return
 	}
 
@@ -430,31 +466,53 @@ func (s *Server) handlePacketUpChunkPOST(w http.ResponseWriter, r *http.Request,
 	if s.cfg.ConfirmTimeout > 0 {
 		_ = rc.SetReadDeadline(time.Now().Add(s.cfg.ConfirmTimeout))
 	}
-	body, err := readBoundedBody(r.Body, r.ContentLength, maxPost)
+	chunk, err := readBoundedBodyPooled(r.Body, r.ContentLength, maxPost)
 	if s.cfg.ConfirmTimeout > 0 {
 		_ = rc.SetReadDeadline(time.Time{})
 	}
-	if err != nil || len(body) == 0 || len(body) > maxPost {
+	if err != nil || len(chunk.data) == 0 || len(chunk.data) > maxPost {
+		putPacketUpBuf(chunk.buf)
 		s.serveDecoyNoBodyDrain(w, r, true)
 		return
 	}
 
-	switch lnk.deliverChunk(seq, body) {
-	case chunkDelivered, chunkDuplicate:
+	switch lnk.deliverChunkPooled(seq, chunk) {
+	case chunkDelivered:
+		writePacketUpAck(w)
+	case chunkDuplicate:
+		putPacketUpBuf(chunk.buf)
 		writePacketUpAck(w)
 	case chunkClosed, chunkOverflow:
+		putPacketUpBuf(chunk.buf)
 		s.serveDecoyNoBodyDrain(w, r, true)
 	}
 }
 
-// readBoundedBody reads up to maxBytes from r. When contentLen is known and
-// within [1, maxBytes], it allocates once and reads in full chunks instead of
-// growing from 512 B (which triggers extra HTTP/2 WINDOW_UPDATE frames and copies).
 func readBoundedBody(r io.Reader, contentLen int64, maxBytes int) ([]byte, error) {
+	chunk, err := readBoundedBodyPooled(r, contentLen, maxBytes)
+	if err != nil {
+		putPacketUpBuf(chunk.buf)
+		return nil, err
+	}
+	if chunk.buf != nil {
+		out := make([]byte, len(chunk.data))
+		copy(out, chunk.data)
+		putPacketUpBuf(chunk.buf)
+		return out, nil
+	}
+	return chunk.data, nil
+}
+
+// readBoundedBodyPooled reads up to maxBytes from r. When contentLen is known and
+// within [1, maxBytes], it borrows a pooled buffer (for <= 256 KiB chunks) and
+// reads in full chunks instead of growing from 512 B (which triggers extra
+// HTTP/2 WINDOW_UPDATE frames and copies).
+func readBoundedBodyPooled(r io.Reader, contentLen int64, maxBytes int) (serverChunk, error) {
 	if contentLen > 0 && contentLen <= int64(maxBytes) {
-		buf := make([]byte, int(contentLen))
+		bp, buf := getPacketUpBuf(int(contentLen))
 		if _, err := io.ReadFull(r, buf); err != nil {
-			return nil, err
+			putPacketUpBuf(bp)
+			return serverChunk{}, err
 		}
 		var extra [1]byte
 		n, err := r.Read(extra[:])
@@ -462,14 +520,17 @@ func readBoundedBody(r io.Reader, contentLen int64, maxBytes int) ([]byte, error
 			over := make([]byte, len(buf)+1)
 			copy(over, buf)
 			over[len(buf)] = extra[0]
-			return over, nil
+			putPacketUpBuf(bp)
+			return serverChunk{data: over}, nil
 		}
 		if err != nil && err != io.EOF {
-			return nil, err
+			putPacketUpBuf(bp)
+			return serverChunk{}, err
 		}
-		return buf, nil
+		return serverChunk{buf: bp, data: buf}, nil
 	}
-	return io.ReadAll(io.LimitReader(r, int64(maxBytes)+1))
+	data, err := io.ReadAll(io.LimitReader(r, int64(maxBytes)+1))
+	return serverChunk{data: data}, err
 }
 
 // writePacketUpAck sends an empty 204 No Content acknowledgement. Using 204
@@ -510,10 +571,12 @@ func (s *Server) handlePacketUpInitPOST(w http.ResponseWriter, r *http.Request, 
 			return
 		}
 	}
-	body, err := readBoundedBody(r.Body, r.ContentLength, maxPost)
+	chunk, err := readBoundedBodyPooled(r.Body, r.ContentLength, maxPost)
+	defer putPacketUpBuf(chunk.buf)
 	if s.cfg.InitTimeout > 0 {
 		_ = rc.SetReadDeadline(time.Time{})
 	}
+	body := chunk.data
 	if err != nil || len(body) < 4 || len(body) > maxPost {
 		s.serveDecoyNoBodyDrain(w, r, true)
 		return

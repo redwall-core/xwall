@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/json"
@@ -232,15 +233,85 @@ func newControlAPIHTTPServer(srvCtx *crypto.ServerContext, registry *mux.ServerR
 	}
 }
 
+var errDuplicateJSONKey = errors.New("duplicate json key")
+
+func checkJSONValueNoDupKeys(dec *json.Decoder, tok json.Token) error {
+	delim, ok := tok.(json.Delim)
+	if !ok {
+		return nil
+	}
+	switch delim {
+	case '{':
+		seen := make(map[string]struct{})
+		for dec.More() {
+			kTok, err := dec.Token()
+			if err != nil {
+				return err
+			}
+			key, ok := kTok.(string)
+			if !ok {
+				return errors.New("non-string json key")
+			}
+			normKey := strings.ToLower(key)
+			if _, dup := seen[normKey]; dup {
+				return errDuplicateJSONKey
+			}
+			seen[normKey] = struct{}{}
+			vTok, err := dec.Token()
+			if err != nil {
+				return err
+			}
+			if err := checkJSONValueNoDupKeys(dec, vTok); err != nil {
+				return err
+			}
+		}
+		_, err := dec.Token() // consume '}'
+		return err
+	case '[':
+		for dec.More() {
+			vTok, err := dec.Token()
+			if err != nil {
+				return err
+			}
+			if err := checkJSONValueNoDupKeys(dec, vTok); err != nil {
+				return err
+			}
+		}
+		_, err := dec.Token() // consume ']'
+		return err
+	default:
+		return nil
+	}
+}
+
+func rejectDuplicateJSONKeys(raw []byte) error {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	return checkJSONValueNoDupKeys(dec, tok)
+}
+
 func decodeStrictAPIJSON(w http.ResponseWriter, r *http.Request, dst any) (int, string) {
 	r.Body = http.MaxBytesReader(w, r.Body, maxAPIRequestBodyBytes)
-	dec := json.NewDecoder(r.Body)
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(dst); err != nil {
+	raw, err := io.ReadAll(r.Body)
+	if err != nil {
 		var maxErr *http.MaxBytesError
 		if errors.As(err, &maxErr) {
 			return http.StatusRequestEntityTooLarge, "request body too large"
 		}
+		return http.StatusBadRequest, "invalid json body"
+	}
+	if err := rejectDuplicateJSONKeys(raw); err != nil {
+		if errors.Is(err, errDuplicateJSONKey) {
+			return http.StatusBadRequest, "duplicate json key"
+		}
+		return http.StatusBadRequest, "invalid json body"
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
 		return http.StatusBadRequest, "invalid json body"
 	}
 	var extra any
@@ -252,16 +323,26 @@ func decodeStrictAPIJSON(w http.ResponseWriter, r *http.Request, dst any) (int, 
 
 func decodeOptionalAPIJSON(w http.ResponseWriter, r *http.Request, dst any) (int, string) {
 	r.Body = http.MaxBytesReader(w, r.Body, maxAPIRequestBodyBytes)
-	dec := json.NewDecoder(r.Body)
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(dst); err != nil {
-		if errors.Is(err, io.EOF) {
-			return 0, ""
-		}
+	raw, err := io.ReadAll(r.Body)
+	if err != nil {
 		var maxErr *http.MaxBytesError
 		if errors.As(err, &maxErr) {
 			return http.StatusRequestEntityTooLarge, "request body too large"
 		}
+		return http.StatusBadRequest, "invalid json body"
+	}
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return 0, ""
+	}
+	if err := rejectDuplicateJSONKeys(raw); err != nil {
+		if errors.Is(err, errDuplicateJSONKey) {
+			return http.StatusBadRequest, "duplicate json key"
+		}
+		return http.StatusBadRequest, "invalid json body"
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
 		return http.StatusBadRequest, "invalid json body"
 	}
 	var extra any
@@ -282,8 +363,63 @@ func writeAPIJSON(w http.ResponseWriter, code int, v any) {
 	}
 }
 
+// initialServerSnapshot retains non-secret restart-only fields and SHA-256
+// hashes of sensitive secrets for SIGHUP diffing without keeping plaintext
+// PrivateKey/PSK/APIToken strings resident on the heap.
+type initialServerSnapshot struct {
+	Listen                string
+	Transport             string
+	Path                  string
+	SplitPath             string
+	PrivateKeySHA256      [32]byte
+	DecoyRoot             string
+	DecoyURL              string
+	APIListen             string
+	StatsListen           string
+	TLSCert               string
+	TLSKey                string
+	APITokenSHA256        [32]byte
+	AllowPrivateTargets   bool
+	SessionIdleTimeoutSec int
+	MaxMemoryMB           int
+	XDrop                 *config.XDropConfig
+	XMine                 *config.XMineServerConfig
+}
+
+func snapshotInitialServerConfig(cfg *config.ServerConfig) *initialServerSnapshot {
+	if cfg == nil {
+		return nil
+	}
+	snap := &initialServerSnapshot{
+		Listen:                cfg.Listen,
+		Transport:             cfg.Transport,
+		Path:                  cfg.Path,
+		SplitPath:             cfg.SplitPath,
+		PrivateKeySHA256:      sha256.Sum256([]byte(cfg.PrivateKey)),
+		DecoyRoot:             cfg.DecoyRoot,
+		DecoyURL:              cfg.DecoyURL,
+		APIListen:             cfg.APIListen,
+		StatsListen:           cfg.StatsListen,
+		TLSCert:               cfg.TLSCert,
+		TLSKey:                cfg.TLSKey,
+		APITokenSHA256:        sha256.Sum256([]byte(cfg.APIToken)),
+		AllowPrivateTargets:   cfg.AllowPrivateTargets,
+		SessionIdleTimeoutSec: cfg.SessionIdleTimeoutSec,
+		MaxMemoryMB:           cfg.EffectiveMaxMemoryMB(),
+	}
+	if cfg.XDrop != nil {
+		xd := *cfg.XDrop
+		snap.XDrop = &xd
+	}
+	if cfg.XMine != nil {
+		xm := *cfg.XMine
+		snap.XMine = &xm
+	}
+	return snap
+}
+
 //nolint:unparam // h2Srv is non-nil on Unix SIGHUP reload (reload_unix.go)
-func reloadServerUsers(cfgPath string, initialCfg *config.ServerConfig, srvCtx *crypto.ServerContext, registry *mux.ServerRegistry, h2Srv *h2.Server, adminMu *sync.Mutex) error {
+func reloadServerUsers(cfgPath string, initialCfg *initialServerSnapshot, srvCtx *crypto.ServerContext, registry *mux.ServerRegistry, h2Srv *h2.Server, adminMu *sync.Mutex) error {
 	newCfg, err := config.LoadServerConfig(cfgPath)
 	if err != nil {
 		log.Printf("xwall sighup reload failed: %v", err)
@@ -295,13 +431,20 @@ func reloadServerUsers(cfgPath string, initialCfg *config.ServerConfig, srvCtx *
 		for i := range newCfg.UserCredentials {
 			clear(newCfg.UserCredentials[i].PSK[:])
 		}
+		newCfg.PrivateKey = ""
+		newCfg.PSK = ""
+		newCfg.APIToken = ""
+		for i := range newCfg.Users {
+			newCfg.Users[i].PSK = ""
+		}
 	}()
 	if initialCfg != nil {
 		warnIfRestartFieldChanged("listen", initialCfg.Listen, newCfg.Listen)
 		warnIfRestartFieldChanged("transport", initialCfg.Transport, newCfg.Transport)
 		warnIfRestartFieldChanged("path", initialCfg.Path, newCfg.Path)
 		warnIfRestartFieldChanged("split_path", initialCfg.SplitPath, newCfg.SplitPath)
-		warnIfRestartFieldChanged("private_key", initialCfg.PrivateKey, newCfg.PrivateKey)
+		newPrivHash := sha256.Sum256([]byte(newCfg.PrivateKey))
+		warnIfRestartValueChanged("private_key", initialCfg.PrivateKeySHA256 != newPrivHash)
 		warnIfRestartFieldChanged("decoy_root", initialCfg.DecoyRoot, newCfg.DecoyRoot)
 		warnIfRestartFieldChanged("decoy_url", initialCfg.DecoyURL, newCfg.DecoyURL)
 		warnIfRestartFieldChanged("api_listen", initialCfg.APIListen, newCfg.APIListen)
@@ -309,12 +452,11 @@ func reloadServerUsers(cfgPath string, initialCfg *config.ServerConfig, srvCtx *
 		warnIfRestartFieldChanged("tls_cert", initialCfg.TLSCert, newCfg.TLSCert)
 		warnIfRestartFieldChanged("tls_key", initialCfg.TLSKey, newCfg.TLSKey)
 
-		oldTokenHash := sha256.Sum256([]byte(initialCfg.APIToken))
 		newTokenHash := sha256.Sum256([]byte(newCfg.APIToken))
-		warnIfRestartValueChanged("api_token", oldTokenHash != newTokenHash)
+		warnIfRestartValueChanged("api_token", initialCfg.APITokenSHA256 != newTokenHash)
 		warnIfRestartValueChanged("allow_private_targets", initialCfg.AllowPrivateTargets != newCfg.AllowPrivateTargets)
 		warnIfRestartValueChanged("session_idle_timeout_sec", initialCfg.SessionIdleTimeoutSec != newCfg.SessionIdleTimeoutSec)
-		warnIfRestartValueChanged("max_memory_mb", initialCfg.EffectiveMaxMemoryMB() != newCfg.EffectiveMaxMemoryMB())
+		warnIfRestartValueChanged("max_memory_mb", initialCfg.MaxMemoryMB != newCfg.EffectiveMaxMemoryMB())
 		warnIfRestartValueChanged("xdrop", !reflect.DeepEqual(initialCfg.XDrop, newCfg.XDrop))
 		warnIfRestartValueChanged("xmine", !reflect.DeepEqual(initialCfg.XMine, newCfg.XMine))
 	}

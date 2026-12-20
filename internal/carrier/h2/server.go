@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log"
 	"net"
 	"net/http"
@@ -306,6 +307,9 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	}
 	if cfg.Transport == "tls" {
 		if err := s.ReloadTLS(); err != nil {
+			if s.decoyClose != nil {
+				s.decoyClose()
+			}
 			return nil, err
 		}
 	}
@@ -1822,31 +1826,46 @@ func stripCookieFromRequest(req *http.Request, names ...string) {
 	}
 }
 
-var errDecoyBlockedTarget = errors.New("xwall h2 decoy: target IP is blocked by SSRF policy")
+var (
+	errDecoyBlockedTarget      = errors.New("xwall h2 decoy: target IP is blocked by SSRF policy")
+	errDecoyResponseTooLarge   = errors.New("xwall h2 decoy: response exceeds maximum allowed size")
+	decoyResponseHeaderTimeout = 5 * time.Second
+	decoyRequestTimeout        = 15 * time.Second
+	decoyMaxResponseBytes      = int64(16 << 20)
+)
 
 var decoyBlockedPrefixes = []netip.Prefix{
-	netip.MustParsePrefix("0.0.0.0/8"),
+	netip.MustParsePrefix("0.0.0.0/8"),        // "This" network (RFC 1122)
 	netip.MustParsePrefix("100.64.0.0/10"),    // CGNAT (RFC 6598)
 	netip.MustParsePrefix("168.63.129.16/32"), // Cloud platform virtual metadata VIP
 	netip.MustParsePrefix("169.254.0.0/16"),   // Link-local / cloud IMDS (169.254.169.254)
-	netip.MustParsePrefix("192.0.0.0/24"),
-	netip.MustParsePrefix("192.0.2.0/24"),
-	netip.MustParsePrefix("192.88.99.0/24"),
-	netip.MustParsePrefix("198.18.0.0/15"),
-	netip.MustParsePrefix("198.51.100.0/24"),
-	netip.MustParsePrefix("203.0.113.0/24"),
-	netip.MustParsePrefix("240.0.0.0/4"),
-	netip.MustParsePrefix("::/96"),
-	netip.MustParsePrefix("100::/64"),
-	netip.MustParsePrefix("100:0:0:1::/64"),
-	netip.MustParsePrefix("64:ff9b::/96"),
-	netip.MustParsePrefix("64:ff9b:1::/48"),
-	netip.MustParsePrefix("fec0::/10"),
-	netip.MustParsePrefix("2001:db8::/32"),
+	netip.MustParsePrefix("192.0.0.0/24"),     // IETF Protocol Assignments (RFC 6890)
+	netip.MustParsePrefix("192.0.2.0/24"),     // TEST-NET-1 documentation (RFC 5737)
+	netip.MustParsePrefix("192.88.99.0/24"),   // Deprecated 6to4 relay anycast (RFC 7526)
+	netip.MustParsePrefix("198.18.0.0/15"),    // Benchmarking / TUN fake-IP (RFC 2544)
+	netip.MustParsePrefix("198.51.100.0/24"),  // TEST-NET-2 documentation (RFC 5737)
+	netip.MustParsePrefix("203.0.113.0/24"),   // TEST-NET-3 documentation (RFC 5737)
+	netip.MustParsePrefix("240.0.0.0/4"),      // Reserved / broadcast (RFC 1112 / RFC 919)
+	netip.MustParsePrefix("::/96"),            // IPv4-compatible IPv6 prefix (deprecated, RFC 4291)
+	netip.MustParsePrefix("100::/64"),         // IPv6 Discard-Only (RFC 6666)
+	netip.MustParsePrefix("100:0:0:1::/64"),   // Dummy IPv6 prefix (RFC 9780)
+	netip.MustParsePrefix("3fff::/20"),        // IPv6 documentation prefix (RFC 9637)
+	netip.MustParsePrefix("5f00::/16"),        // SRv6 segment routing block (RFC 9602)
+	netip.MustParsePrefix("64:ff9b::/96"),     // IPv6 NAT64 well-known prefix (RFC 6052)
+	netip.MustParsePrefix("64:ff9b:1::/48"),   // IPv6 NAT64 local-use prefix (RFC 8215)
+	netip.MustParsePrefix("fec0::/10"),        // IPv6 deprecated site-local (RFC 3879)
+	netip.MustParsePrefix("2001::/32"),        // IPv6 Teredo tunneling (RFC 4380)
+	netip.MustParsePrefix("2001:2::/48"),      // IPv6 BMWG benchmarking (RFC 5180)
+	netip.MustParsePrefix("2001:db8::/32"),    // IPv6 documentation (RFC 3849)
+	netip.MustParsePrefix("2002::/16"),        // IPv6 6to4 tunneling (RFC 3056)
+	netip.MustParsePrefix("::ffff:0:0:0/96"),  // IPv4-translated prefix
 }
 
 func isBlockedDecoyIP(addr netip.Addr, allowLiteralLoopback bool) bool {
 	if !addr.IsValid() {
+		return true
+	}
+	if addr.Is4In6() {
 		return true
 	}
 	ip := addr.Unmap()
@@ -1866,10 +1885,47 @@ func isBlockedDecoyIP(addr netip.Addr, allowLiteralLoopback bool) bool {
 	return false
 }
 
+// safeDecoyRootFS wraps os.Root.FS() so that path-escape errors from symlinks
+// or junctions map cleanly to fs.ErrNotExist instead of HTTP 500.
+type safeDecoyRootFS struct {
+	fsys fs.FS
+}
+
+func (s safeDecoyRootFS) Open(name string) (fs.File, error) {
+	f, err := s.fsys.Open(name)
+	if err != nil {
+		if errors.Is(err, fs.ErrPermission) {
+			return nil, fs.ErrPermission
+		}
+		return nil, fs.ErrNotExist
+	}
+	return f, nil
+}
+
+type decoyCancelKey struct{}
+
+type limitedReadCloser struct {
+	io.Reader
+	closer io.Closer
+	cancel context.CancelFunc
+}
+
+func (l *limitedReadCloser) Close() error {
+	err := l.closer.Close()
+	if l.cancel != nil {
+		l.cancel()
+	}
+	return err
+}
+
 func buildDecoyHandler(decoyRoot, decoyURL string, behindProxy, allowPrivateTargets bool) (http.Handler, func(), error) {
 	if decoyRoot != "" {
-		dir := http.Dir(decoyRoot)
-		fs := http.FileServer(dir)
+		root, err := os.OpenRoot(decoyRoot)
+		if err != nil {
+			return nil, nil, fmt.Errorf("open decoy_root %q: %w", decoyRoot, err)
+		}
+		dir := http.FS(safeDecoyRootFS{fsys: root.FS()})
+		fileSrv := http.FileServer(dir)
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.Method != http.MethodGet && r.Method != http.MethodHead {
 				cleanPath := path.Clean("/" + r.URL.Path)
@@ -1883,11 +1939,11 @@ func buildDecoyHandler(decoyRoot, decoyURL string, behindProxy, allowPrivateTarg
 				return
 			}
 			dw := &decoy404FilterWriter{w: w}
-			fs.ServeHTTP(dw, r)
+			fileSrv.ServeHTTP(dw, r)
 			if dw.code == http.StatusNotFound {
 				writeDefault404(w, behindProxy)
 			}
-		}), nil, nil
+		}), func() { _ = root.Close() }, nil
 	}
 	if decoyURL != "" {
 		u, err := url.Parse(decoyURL)
@@ -1895,7 +1951,7 @@ func buildDecoyHandler(decoyRoot, decoyURL string, behindProxy, allowPrivateTarg
 			return nil, nil, fmt.Errorf("parse decoy_url: invalid url %q", decoyURL)
 		}
 		allowLiteralLoopback := false
-		if literalIP, perr := netip.ParseAddr(u.Hostname()); perr == nil && literalIP.Unmap().IsLoopback() {
+		if literalIP, perr := netip.ParseAddr(u.Hostname()); perr == nil && !literalIP.Is4In6() && literalIP.Unmap().IsLoopback() {
 			allowLiteralLoopback = true
 		}
 		dialer := &net.Dialer{
@@ -1923,6 +1979,7 @@ func buildDecoyHandler(decoyRoot, decoyURL string, behindProxy, allowPrivateTarg
 			MaxIdleConnsPerHost:   16,
 			IdleConnTimeout:       30 * time.Second,
 			TLSHandshakeTimeout:   5 * time.Second,
+			ResponseHeaderTimeout: decoyResponseHeaderTimeout,
 			ExpectContinueTimeout: 1 * time.Second,
 		}
 		rp := &httputil.ReverseProxy{
@@ -1930,8 +1987,43 @@ func buildDecoyHandler(decoyRoot, decoyURL string, behindProxy, allowPrivateTarg
 			Rewrite: func(pr *httputil.ProxyRequest) {
 				pr.SetURL(u)
 				stripCookieFromRequest(pr.Out, gateCookieName, gatePadCookieName)
+				if _, hasDL := pr.Out.Context().Deadline(); !hasDL && decoyRequestTimeout > 0 {
+					ctx, cancel := context.WithTimeout(pr.Out.Context(), decoyRequestTimeout)
+					ctx = context.WithValue(ctx, decoyCancelKey{}, cancel)
+					pr.Out = pr.Out.WithContext(ctx)
+				}
 			},
-			ErrorHandler: func(w http.ResponseWriter, _ *http.Request, _ error) {
+			ModifyResponse: func(resp *http.Response) error {
+				var cancel context.CancelFunc
+				if resp.Request != nil {
+					cancel, _ = resp.Request.Context().Value(decoyCancelKey{}).(context.CancelFunc)
+				}
+				if decoyMaxResponseBytes > 0 {
+					if resp.ContentLength > decoyMaxResponseBytes {
+						_ = resp.Body.Close()
+						if cancel != nil {
+							cancel()
+						}
+						return errDecoyResponseTooLarge
+					}
+					resp.Body = &limitedReadCloser{
+						Reader: io.LimitReader(resp.Body, decoyMaxResponseBytes),
+						closer: resp.Body,
+						cancel: cancel,
+					}
+				} else if cancel != nil {
+					resp.Body = &limitedReadCloser{
+						Reader: resp.Body,
+						closer: resp.Body,
+						cancel: cancel,
+					}
+				}
+				return nil
+			},
+			ErrorHandler: func(w http.ResponseWriter, r *http.Request, _ error) {
+				if cancel, ok := r.Context().Value(decoyCancelKey{}).(context.CancelFunc); ok && cancel != nil {
+					cancel()
+				}
 				writeDefault404(w, behindProxy)
 			},
 		}

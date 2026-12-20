@@ -22,6 +22,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -31,20 +32,23 @@ import (
 )
 
 const (
-	defaultServerPreGateRate  = 100.0
-	defaultServerPreGateBurst = 200
-	maxServerPreGateBuckets   = 16384
-	maxGateReplayEntries      = 16384
-	gateReplayTTL             = 60 * time.Second
-	preAuthConnTimeout        = 10 * time.Second
-	fallbackDialTimeout       = 5 * time.Second
-	fallbackStatusIdleTimeout = 10 * time.Second
-	fallbackPlayIdleTimeout   = 60 * time.Second
-	pqHandshakeTimeout        = 10 * time.Second
-	maxFaviconFileBytes       = 128 << 10 // 128 KiB
-	legacyPingPeekTimeout     = 50 * time.Millisecond
-	decoyMojangMinDelayMs     = 120
-	decoyMojangMaxDelayMs     = 260
+	defaultServerPreGateRate    = 100.0
+	defaultServerPreGateBurst   = 200
+	defaultMaxConcurrentPreAuth = 512
+	defaultMaxPreAuthPerIP      = 16
+	defaultMaxFallbackConns     = 128
+	maxServerPreGateBuckets     = 16384
+	maxGateReplayEntries        = 16384
+	gateReplayTTL               = 60 * time.Second
+	preAuthConnTimeout          = 10 * time.Second
+	fallbackDialTimeout         = 5 * time.Second
+	fallbackStatusIdleTimeout   = 10 * time.Second
+	fallbackPlayIdleTimeout     = 60 * time.Second
+	pqHandshakeTimeout          = 10 * time.Second
+	maxFaviconFileBytes         = 128 << 10 // 128 KiB
+	legacyPingPeekTimeout       = 50 * time.Millisecond
+	decoyMojangMinDelayMs       = 120
+	decoyMojangMaxDelayMs       = 260
 
 	vanillaLoginStartDecodeErrJSON    = `{"translate":"disconnect.genericReason","with":["Internal Exception: io.netty.handler.codec.DecoderException: Failed to decode packet 'serverbound/minecraft:hello'"]}`
 	vanillaLoginStartExtraBytesErrFmt = `{"translate":"disconnect.genericReason","with":["Internal Exception: io.netty.handler.codec.DecoderException: java.io.IOException: Packet login/serverbound/minecraft:hello (aky) was larger than I expected, found %d bytes extra whilst reading packet serverbound/minecraft:hello"]}`
@@ -112,6 +116,15 @@ type Server struct {
 
 	nextLinkID atomic.Uint32
 
+	procStart time.Time
+
+	globalPreAuthSem chan struct{}
+	preAuthIPMu      sync.Mutex
+	preAuthIPCounts  map[string]int
+	maxPreAuthPerIP  int
+	rsaDecryptSem    chan struct{}
+	fallbackSem      chan struct{}
+
 	rateMu      sync.Mutex
 	rateBuckets map[string]*preGateBucket
 	rateLRU     *list.List
@@ -171,6 +184,9 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		if imgCfg.Width != 64 || imgCfg.Height != 64 {
 			return nil, fmt.Errorf("xwall xmine: favicon %q must be 64x64 PNG, got %dx%d", cfg.FaviconPath, imgCfg.Width, imgCfg.Height)
 		}
+		if _, err := png.Decode(bytes.NewReader(data)); err != nil {
+			return nil, fmt.Errorf("xwall xmine: favicon %q failed PNG decode: %w", cfg.FaviconPath, err)
+		}
 		faviconDataURI = "data:image/png;base64," + base64.StdEncoding.EncodeToString(data)
 	}
 
@@ -187,16 +203,27 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	var seedBuf [8]byte
 	_, _ = rand.Read(seedBuf[:])
 
+	rsaLimit := runtime.GOMAXPROCS(0) * 4
+	if rsaLimit < 4 {
+		rsaLimit = 4
+	}
+
 	s := &Server{
-		cfg:           cfg,
-		rsaKey:        rsaKey,
-		pubKeyDER:     pubDER,
-		favicon:       faviconDataURI,
-		slpSeed:       binary.BigEndian.Uint64(seedBuf[:]),
-		rateBuckets:   make(map[string]*preGateBucket, 64),
-		rateLRU:       list.New(),
-		replayEntries: make(map[[16]byte]*gateReplayEntry, 64),
-		replayLRU:     list.New(),
+		cfg:              cfg,
+		rsaKey:           rsaKey,
+		pubKeyDER:        pubDER,
+		favicon:          faviconDataURI,
+		slpSeed:          binary.BigEndian.Uint64(seedBuf[:]),
+		procStart:        time.Now().Add(-time.Second),
+		globalPreAuthSem: make(chan struct{}, defaultMaxConcurrentPreAuth),
+		preAuthIPCounts:  make(map[string]int, 64),
+		maxPreAuthPerIP:  defaultMaxPreAuthPerIP,
+		rsaDecryptSem:    make(chan struct{}, rsaLimit),
+		fallbackSem:      make(chan struct{}, defaultMaxFallbackConns),
+		rateBuckets:      make(map[string]*preGateBucket, 64),
+		rateLRU:          list.New(),
+		replayEntries:    make(map[[16]byte]*gateReplayEntry, 64),
+		replayLRU:        list.New(),
 	}
 	s.preAuthTimeout.Store(int64(preAuthConnTimeout))
 	s.fallbackStatusTimeout.Store(int64(fallbackStatusIdleTimeout))
@@ -260,6 +287,12 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 			s.wg.Wait()
 			return err
 		}
+		select {
+		case s.globalPreAuthSem <- struct{}{}:
+		default:
+			_ = conn.Close()
+			continue
+		}
 		if tc, ok := conn.(interface{ SetNoDelay(bool) error }); ok {
 			_ = tc.SetNoDelay(true)
 		}
@@ -296,7 +329,45 @@ func (s *Server) Close() error {
 	return nil
 }
 
+func (s *Server) acquirePreAuthIP(ip string) bool {
+	s.preAuthIPMu.Lock()
+	defer s.preAuthIPMu.Unlock()
+	if s.preAuthIPCounts[ip] >= s.maxPreAuthPerIP {
+		return false
+	}
+	s.preAuthIPCounts[ip]++
+	return true
+}
+
+func (s *Server) releasePreAuthIP(ip string) {
+	s.preAuthIPMu.Lock()
+	if cur := s.preAuthIPCounts[ip]; cur <= 1 {
+		delete(s.preAuthIPCounts, ip)
+	} else {
+		s.preAuthIPCounts[ip] = cur - 1
+	}
+	s.preAuthIPMu.Unlock()
+}
+
 func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
+	globalReleased := false
+	releaseGlobal := func() {
+		if !globalReleased {
+			globalReleased = true
+			<-s.globalPreAuthSem
+		}
+	}
+	ipAcquired := false
+	var ipKey string
+	releasePreAuth := func() {
+		if ipAcquired {
+			ipAcquired = false
+			s.releasePreAuthIP(ipKey)
+		}
+		releaseGlobal()
+	}
+	defer releasePreAuth()
+
 	handOff := false
 	defer func() {
 		if !handOff {
@@ -315,6 +386,12 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 		}
 		clientIP = normalizeIPBucketKey(parsedIP)
 	}
+
+	if !s.acquirePreAuthIP(clientIP) {
+		return
+	}
+	ipKey = clientIP
+	ipAcquired = true
 
 	if !s.allowPreGate(clientIP) {
 		return
@@ -340,7 +417,11 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 	if err != nil {
 		return
 	}
-	if _, serr := readMCString(hr, 255); serr != nil {
+	maxServerAddrLen := 255
+	if s.cfg.FallbackAddr != "" {
+		maxServerAddrLen = 1024
+	}
+	if _, serr := readMCString(hr, maxServerAddrLen); serr != nil {
 		return
 	}
 	var portBuf [2]byte
@@ -356,11 +437,36 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 	case mcStateStatus:
 		s.handleStatus(ctx, conn, br, rawHandshake)
 	case mcStateLogin:
-		handOff = s.handleLogin(ctx, conn, br, protoVer, rawHandshake)
+		// Vanilla protocol version check (when no fallback backend is configured):
+		// reply immediately after Handshake (before Login Start) with plaintext
+		// Login Disconnect (incompatible version), matching vanilla Minecraft.
+		if s.cfg.FallbackAddr == "" && int(protoVer) != s.cfg.ProtocolVersion {
+			s.sendIncompatibleDisconnect(conn)
+			return
+		}
+		handOff = s.handleLogin(ctx, conn, br, protoVer, rawHandshake, releasePreAuth)
 	case mcStateTransfer:
+		if s.cfg.FallbackAddr != "" {
+			releasePreAuth()
+			s.relayToFallback(ctx, conn, br, rawHandshake)
+			return
+		}
 		s.sendPlainLoginDisconnect(conn, `{"translate":"multiplayer.disconnect.transfers_disabled"}`)
 	default:
 		return
+	}
+}
+
+func (s *Server) sendIncompatibleDisconnect(conn net.Conn) {
+	incompat, merr := json.Marshal(struct {
+		Translate string   `json:"translate"`
+		With      []string `json:"with"`
+	}{
+		Translate: "multiplayer.disconnect.incompatible",
+		With:      []string{s.cfg.VersionName},
+	})
+	if merr == nil {
+		s.sendPlainLoginDisconnect(conn, string(incompat))
 	}
 }
 
@@ -628,7 +734,7 @@ func (s *Server) cachedStatusResponseFrame(now time.Time) ([]byte, error) {
 	return frame, nil
 }
 
-func (s *Server) handleLogin(ctx context.Context, conn net.Conn, br *bufio.Reader, protoVer int32, rawHandshake []byte) bool {
+func (s *Server) handleLogin(ctx context.Context, conn net.Conn, br *bufio.Reader, protoVer int32, rawHandshake []byte, releasePreAuth func()) bool {
 	pktID, loginPayload, rawLoginStart, err := readMCPacket(br)
 	if err != nil {
 		return false
@@ -679,22 +785,6 @@ func (s *Server) handleLogin(ctx context.Context, conn net.Conn, br *bufio.Reade
 			s.sendPlainLoginDisconnect(conn, fmt.Sprintf(vanillaLoginStartExtraBytesErrFmt, extraBytes))
 		} else {
 			s.sendPlainLoginDisconnect(conn, vanillaLoginStartDecodeErrJSON)
-		}
-		return false
-	}
-
-	// Vanilla protocol version check (when no fallback backend is configured):
-	// reply immediately with plaintext Login Disconnect (incompatible version).
-	if s.cfg.FallbackAddr == "" && int(protoVer) != s.cfg.ProtocolVersion {
-		incompat, merr := json.Marshal(struct {
-			Translate string   `json:"translate"`
-			With      []string `json:"with"`
-		}{
-			Translate: "multiplayer.disconnect.incompatible",
-			With:      []string{s.cfg.VersionName},
-		})
-		if merr == nil {
-			s.sendPlainLoginDisconnect(conn, string(incompat))
 		}
 		return false
 	}
@@ -801,14 +891,26 @@ func (s *Server) handleLogin(ctx context.Context, conn net.Conn, br *bufio.Reade
 	}
 
 	// Non-matching client (vanilla Minecraft player or active probe):
-	// Always perform both RSA-1024 PKCS#1 v1.5 decryptions unconditionally to
-	// avoid a 1-vs-2 RSA timing oracle on Field1.
+	// Bound concurrent RSA-1024 decryptions to prevent CPU DoS, and always
+	// perform both RSA-1024 PKCS#1 v1.5 decryptions unconditionally to avoid
+	// a 1-vs-2 RSA timing oracle on Field1.
+	rsaWait := time.NewTimer(s.getPreAuthTimeout())
+	select {
+	case s.rsaDecryptSem <- struct{}{}:
+		rsaWait.Stop()
+	case <-rsaWait.C:
+		return false
+	case <-ctx.Done():
+		rsaWait.Stop()
+		return false
+	}
 	//nolint:staticcheck // Minecraft Java Edition wire protocol mandates RSA-1024 PKCS#1 v1.5 for vanilla client decoy/fallback
 	sharedSecret, err1 := rsa.DecryptPKCS1v15(rand.Reader, s.rsaKey, field1)
 	defer clear(sharedSecret)
 	//nolint:staticcheck // Minecraft Java Edition wire protocol mandates RSA-1024 PKCS#1 v1.5 for vanilla client decoy/fallback
 	decToken, err2 := rsa.DecryptPKCS1v15(rand.Reader, s.rsaKey, field2)
 	defer clear(decToken)
+	<-s.rsaDecryptSem
 
 	if err1 != nil || len(sharedSecret) != 16 || err2 != nil || subtle.ConstantTimeCompare(decToken, verifyToken[:]) != 1 {
 		s.sendPlainLoginDisconnect(conn, vanillaProtocolErrJSON)
@@ -826,6 +928,7 @@ func (s *Server) handleLogin(ctx context.Context, conn net.Conn, br *bufio.Reade
 
 	if s.cfg.FallbackAddr != "" {
 		// Bridge AES-128-CFB8 client <-> plaintext offline-mode fallback backend.
+		releasePreAuth()
 		preReplay := make([]byte, 0, len(rawHandshake)+len(rawLoginStart))
 		preReplay = append(preReplay, rawHandshake...)
 		preReplay = append(preReplay, rawLoginStart...)
@@ -853,6 +956,12 @@ func (s *Server) handleLogin(ctx context.Context, conn net.Conn, br *bufio.Reade
 }
 
 func (s *Server) relayToFallback(ctx context.Context, clientConn net.Conn, br *bufio.Reader, preBytes []byte) {
+	select {
+	case s.fallbackSem <- struct{}{}:
+		defer func() { <-s.fallbackSem }()
+	default:
+		return
+	}
 	d := net.Dialer{Timeout: fallbackDialTimeout}
 	backend, err := d.DialContext(ctx, "tcp", s.cfg.FallbackAddr)
 	if err != nil {
@@ -876,6 +985,12 @@ func (s *Server) relayToFallback(ctx context.Context, clientConn net.Conn, br *b
 }
 
 func (s *Server) relayEncryptedToFallback(ctx context.Context, clientConn net.Conn, br *bufio.Reader, enc, dec cipher.Stream, preBytes []byte) {
+	select {
+	case s.fallbackSem <- struct{}{}:
+		defer func() { <-s.fallbackSem }()
+	default:
+		return
+	}
 	d := net.Dialer{Timeout: fallbackDialTimeout}
 	backend, err := d.DialContext(ctx, "tcp", s.cfg.FallbackAddr)
 	if err != nil {
@@ -920,7 +1035,7 @@ func bridgeConns(ctx context.Context, clientConn net.Conn, clientR io.Reader, cl
 	var lastActivity atomic.Int64
 	lastActivity.Store(time.Now().UnixNano())
 
-	copyDir := func(dstConn, srcConn net.Conn, dst io.Writer, src io.Reader, fromBackend bool) {
+	copyDir := func(dstConn, srcConn net.Conn, dst io.Writer, src io.Reader, fromBackend bool) bool {
 		buf := make([]byte, 8192)
 		for {
 			var waitDur time.Duration
@@ -930,7 +1045,7 @@ func bridgeConns(ctx context.Context, clientConn net.Conn, clientR io.Reader, cl
 			default:
 				elapsed := time.Since(time.Unix(0, lastActivity.Load()))
 				if elapsed >= activeIdle {
-					return
+					return false
 				}
 				waitDur = activeIdle - elapsed
 			}
@@ -943,17 +1058,28 @@ func bridgeConns(ctx context.Context, clientConn net.Conn, clientR io.Reader, cl
 				lastActivity.Store(time.Now().UnixNano())
 				_ = dstConn.SetWriteDeadline(time.Now().Add(activeIdle))
 				if werr := writeFull(dst, buf[:n]); werr != nil {
-					return
+					return false
 				}
 			}
 			if rerr != nil {
+				if errors.Is(rerr, io.EOF) {
+					return true
+				}
 				if isNetTimeout(rerr) && backendResponded.Load() {
 					if time.Since(time.Unix(0, lastActivity.Load())) < activeIdle {
 						continue
 					}
 				}
-				return
+				return false
 			}
+		}
+	}
+
+	closeWrite := func(c net.Conn) {
+		if cw, ok := c.(interface{ CloseWrite() error }); ok {
+			_ = cw.CloseWrite()
+		} else {
+			_ = c.Close()
 		}
 	}
 
@@ -961,13 +1087,19 @@ func bridgeConns(ctx context.Context, clientConn net.Conn, clientR io.Reader, cl
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		copyDir(backend, clientConn, backend, clientR, false)
+		if copyDir(backend, clientConn, backend, clientR, false) {
+			closeWrite(backend)
+			return
+		}
 		_ = backend.Close()
 		_ = clientConn.Close()
 	}()
 	go func() {
 		defer wg.Done()
-		copyDir(clientConn, backend, clientW, backend, true)
+		if copyDir(clientConn, backend, clientW, backend, true) {
+			closeWrite(clientConn)
+			return
+		}
 		_ = clientConn.Close()
 		_ = backend.Close()
 	}()
@@ -1004,7 +1136,7 @@ func smoothOnlinePlayers(now time.Time, maxPlayers int, seed uint64) int {
 }
 
 func (s *Server) allowPreGate(key string) bool {
-	nowNs := time.Now().UnixNano()
+	nowNs := time.Since(s.procStart).Nanoseconds()
 	s.rateMu.Lock()
 	defer s.rateMu.Unlock()
 
@@ -1044,7 +1176,7 @@ func (s *Server) allowPreGate(key string) bool {
 }
 
 func (s *Server) recordGateReplay(key [16]byte) bool {
-	nowNs := time.Now().UnixNano()
+	nowNs := time.Since(s.procStart).Nanoseconds()
 	expNs := nowNs + int64(gateReplayTTL)
 
 	s.replayMu.Lock()

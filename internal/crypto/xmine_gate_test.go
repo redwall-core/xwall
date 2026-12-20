@@ -4,7 +4,10 @@ import (
 	"bytes"
 	"context"
 	"crypto/ecdh"
+	"crypto/hkdf"
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"sync"
@@ -166,6 +169,119 @@ func TestXMineGateDeriveAndVerify(t *testing.T) {
 		t.Fatal("ClearKeys did not clear ServerContext maps/keys")
 	}
 	srvCtx.usersMu.RUnlock()
+}
+
+func TestXMineGateStdlibParityAndZeroAllocs(t *testing.T) {
+	priv, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub := priv.PublicKey().Bytes()
+	psk, err := GeneratePSK()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify clearSecrets wipes both PSK and xmineGateKey.
+	cred := UserCredential{Name: "wipe", PSK: psk}
+	cred.xmineGateKey, err = DeriveXMineGateKey(psk[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	cred.clearSecrets()
+	var zero32 [32]byte
+	if cred.PSK != zero32 || cred.xmineGateKey != zero32 {
+		t.Fatal("clearSecrets did not wipe both PSK and xmineGateKey")
+	}
+
+	// Differential parity against stdlib crypto/hkdf.Key and crypto/hmac.New
+	// for both short (< 64 B) and long (> 64 B) salts.
+	for _, derLen := range []int{16, 162} {
+		pubKeyDER := make([]byte, derLen)
+		_, _ = rand.Read(pubKeyDER)
+		verifyToken := []byte{0x11, 0x22, 0x33, 0x44}
+		var field1 [128]byte
+		_, _ = rand.Read(field1[:])
+
+		gotMask, derr := DeriveXMineUIDMask(pub, pubKeyDER, verifyToken, field1[:])
+		if derr != nil {
+			t.Fatal(derr)
+		}
+		var salt []byte
+		salt = append(salt, pubKeyDER...)
+		salt = append(salt, verifyToken...)
+		salt = append(salt, field1[:]...)
+		wantMask, derr := hkdf.Key(sha256.New, pub, salt, xmineUIDMaskInfo, XMineUserIDLen)
+		if derr != nil {
+			t.Fatal(derr)
+		}
+		if !bytes.Equal(gotMask[:], wantMask) {
+			t.Fatalf("DeriveXMineUIDMask(derLen=%d) mismatch: got %x want %x", derLen, gotMask, wantMask)
+		}
+
+		gotGK, derr := DeriveXMineGateKey(psk[:])
+		if derr != nil {
+			t.Fatal(derr)
+		}
+		wantGK, derr := hkdf.Key(sha256.New, psk[:], nil, xmineGateKeyInfo, 32)
+		if derr != nil {
+			t.Fatal(derr)
+		}
+		if !bytes.Equal(gotGK[:], wantGK) {
+			t.Fatalf("DeriveXMineGateKey mismatch: got %x want %x", gotGK, wantGK)
+		}
+
+		maskedUID := []byte{1, 2, 3, 4, 5, 6, 7, 8}
+		gotTag := ComputeXMineGateTag(&gotGK, pubKeyDER, verifyToken, field1[:], maskedUID)
+		mac := hmac.New(sha256.New, gotGK[:])
+		_, _ = mac.Write([]byte(xmineGateTagDomain))
+		_, _ = mac.Write(pubKeyDER)
+		_, _ = mac.Write(verifyToken)
+		_, _ = mac.Write(field1[:])
+		_, _ = mac.Write(maskedUID)
+		if !bytes.Equal(gotTag[:], mac.Sum(nil)) {
+			t.Fatalf("ComputeXMineGateTag(derLen=%d) mismatch", derLen)
+		}
+
+		gotCTR, derr := DeriveXMineCTRMaterial(psk[:], verifyToken, field1[:], gotTag[:])
+		if derr != nil {
+			t.Fatal(derr)
+		}
+		var ctrSalt []byte
+		ctrSalt = append(ctrSalt, verifyToken...)
+		ctrSalt = append(ctrSalt, field1[:]...)
+		ctrSalt = append(ctrSalt, gotTag[:]...)
+		wantCTR, derr := hkdf.Key(sha256.New, psk[:], ctrSalt, xmineCTRInfo, 64)
+		if derr != nil {
+			t.Fatal(derr)
+		}
+		if !bytes.Equal(gotCTR[:], wantCTR) {
+			t.Fatalf("DeriveXMineCTRMaterial(derLen=%d) mismatch", derLen)
+		}
+	}
+
+	// VerifyXMineGate must stay allocation-free (<= 5 allocs/op; expected 0).
+	srvCtx, err := NewServerContextWithUsers(priv.Bytes(), []UserCredential{{Name: "alice", PSK: psk}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srvCtx.ClearKeys()
+	pubKeyDER := make([]byte, 162)
+	_, _ = rand.Read(pubKeyDER)
+	verifyToken := []byte{0xDE, 0xAD, 0xBE, 0xEF}
+	var field1 [128]byte
+	_, _ = rand.Read(field1[:])
+	field2 := buildTestXMineFields(t, pub, psk[:], pubKeyDER, verifyToken, field1[:])
+
+	allocs := testing.AllocsPerRun(200, func() {
+		name, _, ok := srvCtx.VerifyXMineGate(pubKeyDER, verifyToken, field1[:], field2[:])
+		if !ok || name != "alice" {
+			t.Fatalf("VerifyXMineGate = (%q, %v)", name, ok)
+		}
+	})
+	if allocs > 5 {
+		t.Fatalf("VerifyXMineGate allocs/op = %.1f, want <= 5", allocs)
+	}
 }
 
 func TestXMineGateConcurrent1000Way(t *testing.T) {

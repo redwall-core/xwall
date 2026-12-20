@@ -100,7 +100,7 @@ func (c *UDPConn) ReadFrom(p []byte) (int, net.Addr, error) {
 			// the newest generation instead of spuriously timing out.
 			continue
 		}
-		if !deadline.IsZero() && !now.Before(deadline) {
+		if !deadline.IsZero() && (!now.Before(deadline) || (readCtx.Err() != nil && !c.flow.IsClosed())) {
 			return 0, nil, os.ErrDeadlineExceeded
 		}
 		if c.flow.IsClosed() {

@@ -212,6 +212,7 @@ type Link struct {
 	s2cDeletedUpTo    uint64
 	sendWakeCh        chan struct{}
 	sendSpaceCh       chan struct{}
+	rxWakeCh          chan struct{}
 	flushDoneCh       chan struct{}
 	txLimiter         *rateLimiter
 
@@ -287,6 +288,7 @@ func newLink(p linkParams) *Link {
 		knockSent:   !p.isClient,
 		sendWakeCh:  make(chan struct{}, 1),
 		sendSpaceCh: make(chan struct{}, 1),
+		rxWakeCh:    make(chan struct{}, 1),
 		flushDoneCh: make(chan struct{}),
 		txLimiter:   newRateLimiter(p.cfg.MaxRateMbps, effSeg, p.cfg.Clock),
 		recvCh:      make(chan []byte, recvQueueDepth),
@@ -654,6 +656,10 @@ func (l *Link) sendLoop() {
 		if l.isClient {
 			l.recordActivity(l.cfg.Clock())
 		}
+		select {
+		case l.rxWakeCh <- struct{}{}:
+		default:
+		}
 	}
 }
 
@@ -784,17 +790,17 @@ func (l *Link) recvLoop(initialBatches [][]byte) {
 		return false
 	}
 
-	sleepClampedTTL := func(base time.Duration, checkTTL bool) bool {
+	sleepClampedTTL := func(base time.Duration, checkTTL, wakeOnSend bool) (bool, bool) {
 		if checkTTL && !l.isClient && l.cfg.SessionTTL > 0 {
 			rem := l.cfg.SessionTTL - l.idleDuration(l.cfg.Clock())
 			if rem <= 0 {
-				return true
+				return true, false
 			}
 			if base > rem {
-				return l.sleepRaw(rem)
+				return l.sleepRaw(rem, wakeOnSend)
 			}
 		}
-		return l.sleepWithJitter(base)
+		return l.sleepWithJitter(base, wakeOnSend)
 	}
 
 	for {
@@ -872,7 +878,7 @@ func (l *Link) recvLoop(initialBatches [][]byte) {
 			} else {
 				errBackoff = nextWakeDelay(errBackoff, maxErrBackoff)
 			}
-			if !sleepClampedTTL(errBackoff, true) {
+			if ok, _ := sleepClampedTTL(errBackoff, true, false); !ok {
 				return
 			}
 			continue
@@ -932,17 +938,29 @@ func (l *Link) recvLoop(initialBatches [][]byte) {
 				}
 			}
 
-			if !sleepClampedTTL(pollDelay, !hasHigher) {
+			inSleep := l.cfg.SleepAfter > 0 && !hasHigher && (!l.isClient || nextSeq != 0) && l.idleDuration(now) >= l.cfg.SleepAfter
+			waitDelay := pollDelay
+			if inSleep {
+				waitDelay = l.cfg.sleepBaseInterval(now)
+			}
+			ok, woke := sleepClampedTTL(waitDelay, !hasHigher, inSleep)
+			if !ok {
 				return
 			}
-			wakeCap := l.cfg.WakeMaxPoll
-			if l.isClient && nextSeq == 0 {
-				hsCap := min(max(l.cfg.ActivePoll*3, l.cfg.SleepPoll/12), 600*time.Millisecond)
-				if hsCap < wakeCap {
-					wakeCap = hsCap
-				}
+			if woke {
+				pollDelay = l.cfg.ActivePoll
+				continue
 			}
-			pollDelay = nextWakeDelay(pollDelay, wakeCap)
+			if !inSleep {
+				wakeCap := l.cfg.WakeMaxPoll
+				if l.isClient && nextSeq == 0 {
+					hsCap := min(max(l.cfg.ActivePoll*3, l.cfg.SleepPoll/12), 600*time.Millisecond)
+					if hsCap < wakeCap {
+						wakeCap = hsCap
+					}
+				}
+				pollDelay = nextWakeDelay(pollDelay, wakeCap)
+			}
 			continue
 		}
 
@@ -987,25 +1005,35 @@ func (l *Link) recvLoop(initialBatches [][]byte) {
 	}
 }
 
-func (l *Link) sleepWithJitter(base time.Duration) bool {
+func (l *Link) sleepWithJitter(base time.Duration, wakeOnSend bool) (bool, bool) {
 	floor := minPollFloor
 	if l.cfg.ActivePoll < floor {
 		floor = l.cfg.ActivePoll
 	}
-	return l.sleepRaw(applyPollJitter(base, l.cfg.PollJitterPct, floor))
+	return l.sleepRaw(applyPollJitter(base, l.cfg.PollJitterPct, floor), wakeOnSend)
 }
 
-func (l *Link) sleepRaw(d time.Duration) bool {
+func (l *Link) sleepRaw(d time.Duration, wakeOnSend bool) (bool, bool) {
 	if d <= 0 {
-		return l.rxCtx.Err() == nil
+		return l.rxCtx.Err() == nil, false
 	}
 	timer := time.NewTimer(d)
 	defer timer.Stop()
+	if wakeOnSend {
+		select {
+		case <-l.rxCtx.Done():
+			return false, false
+		case <-l.rxWakeCh:
+			return true, true
+		case <-timer.C:
+			return true, false
+		}
+	}
 	select {
 	case <-l.rxCtx.Done():
-		return false
+		return false, false
 	case <-timer.C:
-		return true
+		return true, false
 	}
 }
 

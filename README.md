@@ -1,16 +1,16 @@
-# xwall v2.1.0
+# xwall v2.1.1
 
 [English](README.md) | [Русский](README.ru.md)
 
 **xwall** is a high-performance, TCP-only VPN transport and stream-multiplexing engine engineered for high-censorship networks (TSPU / DPI) with strict focus on **ultra-low latency** for messengers, web browsing, and interactive applications, **zero-drop stream migration**, and **post-quantum end-to-end encryption**.
 
-![xwall v2.1.0 Transport Modes Throughput](docs/assets/bench-transports.svg)
+![xwall v2.1.1 Transport Modes Throughput](docs/assets/bench-transports.svg)
 
 ---
 
 ## Architecture Overview
 
-`xwall v2.1.0` uses a clean 3-layer modular stack:
+`xwall v2.1.1` uses a clean 3-layer modular stack:
 
 ```text
 +-----------------------------------------------------------------------------+
@@ -146,7 +146,7 @@ For desktop GUI proxy clients with TUN support, see the companion fork **xwall-m
 | `path` | `string` | required (`h2c`/`tls`) | Secret HTTP/2 path (`2..128` chars, leading `/`, no `//` or `..`). |
 | `split_path` | `string` | `""` | Optional separate POST uplink path for `split` and `packet-up` modes. |
 | `tls_cert`, `tls_key` | `string` | `""` | PEM certificate & key paths (required when `transport: "tls"`). |
-| `decoy_root`, `decoy_url` | `string` | `""` | Static decoy directory or upstream HTTP decoy URL (mutually exclusive). |
+| `decoy_root`, `decoy_url` | `string` | `""` | Static decoy directory (confined via `os.OpenRoot` against symlink/junction escapes) or upstream HTTP decoy URL with SSRF/timeout/body-size limits (mutually exclusive). |
 | `private_key` | `string` | required | 32-byte server X25519 static private key (raw base64url). |
 | `psk` | `string` | `""` | Single-user 32-byte PSK (mapped to `"default"`). Mutually exclusive with `users`; both may be omitted if `api_listen` is set. |
 | `users` | `[]object` | `[]` | Named multi-user credentials `[{"name": "...", "psk": "..."}]` (up to `10,000` users). Mutually exclusive with `psk`; both may be omitted if `api_listen` is set. |
@@ -249,7 +249,7 @@ Literal IPv6 hosts must be bracketed (`[2001:db8::1]:443`). Applications embeddi
 
 ### CLI Utilities & Control API (Loopback-Only)
 
-- **`xwall check -c <config.json> [-type auto|server|client]`**: offline syntax, key-entropy, and schema validation.
+- **`xwall check -c <config.json> [-type auto|server|client]`**: offline syntax, key-entropy, and strict JSON schema validation (`DisallowUnknownFields`, conflicting transport-field checks, and Unicode Bidi/`Cf` rejection).
 - **`xwall ctl -c <server.json> <status|users|useradd <name> [-psk <base64url>]|userdel <name>|kick <name>>`**: loopback Control API CLI client (reads `api_listen` and `api_token` directly from `server.json`, with automatic HTTP redirects disabled via `http.ErrUseLastResponse`).
 - **`GET /stats`** (on `stats_listen`): JSON snapshot of active sessions, active streams, active UDP flows, ring memory usage, per-user byte counters, and `total_retx_bytes`.
 - **Authenticated Control API** (on `api_listen`, requires `Authorization: Bearer <api_token>` and loopback `Host`):
@@ -268,10 +268,10 @@ Literal IPv6 hosts must be bracketed (`[2001:db8::1]:443`). Applications embeddi
 
 - **TCP-Only Carrier, QoS Envelope & UDP Limits:** Application UDP rides inside TCP (FullCone UDP-over-TCP, hard-capped at `MaxUDPFlowsPerSession = 128` simultaneous UDP flows per session). This eliminates UDP blocking/throttling by TSPU/DPI, at the cost of inheriting TCP congestion control and head-of-line blocking under severe packet loss or 100% physical link saturation; proactive carrier link rotation under continuous bulk load carries ~2–3% typical retransmission overhead.
 - **Unconditional IPv4-Mapped IPv6 Rejection:** IPv4-mapped IPv6 targets (`::ffff:0:0:0/96`) are rejected unconditionally across all ingress interfaces (`SOCKS5 TCP` `REP=0x08`, `SOCKS5 UDP`, and `HTTP CONNECT` `400 Bad Request`) and wire/outbound paths regardless of `allow_private_targets`.
-- **Warm Pool vs. TLS 1.3 0-RTT:** Rather than relying on replayable TLS 1.3 0-RTT early data, `xwall` maintains a small warm pool (`pool_size=2` for H2, `pool_size=1` for XMINE) with uTLS TLS PSK resumption so new logical streams open in 1 RTT (`50.6 ms` at 50 ms RTT vs. `113.0 ms` cold). Non-retryable failures (`tls_cert_sha256` pin mismatch, `404` gate rejection, `XMINE` prologue auth rejection) fail fast in `Session.Start()`.
-- **HTTP/2 Chrome 155 Wire Parity (`chromeH2Conn`) & CDN Intermediaries:** Client-to-server HTTP/2 traffic uses `chromeH2Conn` over `uTLS HelloChrome_155` (JA4 `t13d1517h2_8daaf6152771_cb7bf5808d99`), matching Chrome 155's 4-setting preface, `15 MiB` initial connection window, half-window `WINDOW_UPDATE` cadence, and exact `16,401 B` TLS 1.3 records with zero split-tail records. A TLS-terminating CDN or reverse proxy (such as Cloudflare in `packet-up` mode) still observes cleartext HTTP/2 paths, request timing, and `Cookie: _sid` metadata, while all application payloads and destination addresses remain E2E encrypted inside `Envelope` records.
-- **`XMINE` Masquerade Scope & Honest Boundaries:** `XMINE` disguises direct TCP `:25565` traffic as a vanilla Minecraft Java Edition Online Mode server (including Legacy Ping, vanilla-ordered SLP, `O(1)` RSA-1024-indistinguishable gate, and constant 2× RSA + Mojang `AES-128-CFB8` fallback). Pairing `fallback_addr` with a real Minecraft server provides full active-probe indistinguishability, and `max_upload_mbps` shapes sustained bulk uploads (Lane-2 only) to avoid anomalous sustained upstream bursts on game ports. Like any direct-VPS TCP protocol, `XMINE` does not bypass strict cloud-only/domain-whitelist networks (use `XDrop` for those).
-- **Active Probing & Decoy Discipline:** On HTTP/2 modes, any request with a missing/invalid `_sid` cookie, wrong path, expired timestamp, incomplete `POST`, or replay receives a uniform `404` / decoy response without body-length or timing oracles before `HTTP 200 OK` is ever emitted. Always host a realistic static site in `decoy_root` (or Nginx with `proxy_intercept_errors on`, `grpc_intercept_errors on`, `msie_padding off`, and `@decoy_404`).
+- **Warm Pool vs. TLS 1.3 0-RTT:** Rather than relying on replayable TLS 1.3 0-RTT early data, `xwall` maintains a small warm pool (`pool_size=2` for H2, `pool_size=1` for XMINE) with uTLS TLS PSK resumption so new logical streams open in 1 RTT (`50.6 ms` at 50 ms RTT vs. `112.1 ms` cold). Non-retryable failures (`tls_cert_sha256` pin mismatch, `404` gate rejection, `XMINE` prologue auth rejection) fail fast in `Session.Start()`.
+- **HTTP/2 Chrome 155 Wire Parity (`chromeH2Conn`) & CDN Intermediaries:** Client-to-server HTTP/2 traffic uses `chromeH2Conn` over `uTLS HelloChrome_155` (JA4 `t13d1517h2_8daaf6152771_cb7bf5808d99`), matching Chrome 155's 4-setting preface, `15 MiB` initial connection window, half-window `WINDOW_UPDATE` cadence, and burst-batched `16,401 B` TLS 1.3 records with zero split-tail records (lifting warm `packet-up` bursts up to `91.8–103.0 MiB/s`). A TLS-terminating CDN or reverse proxy (such as Cloudflare in `packet-up` mode) still observes cleartext HTTP/2 paths, request timing, and `Cookie: _sid` metadata, while all application payloads and destination addresses remain E2E encrypted inside `Envelope` records.
+- **`XMINE` Masquerade Scope & Honest Boundaries:** `XMINE` disguises direct TCP `:25565` traffic as a vanilla Minecraft Java Edition Online Mode server (including Legacy Ping, vanilla-ordered SLP, `0 B/op` `O(1)` RSA-1024-indistinguishable gate, and constant 2× RSA + Mojang `AES-128-CFB8` fallback), reaching `149.4 MiB/s` median (peak `160.9 MiB/s`) on a single loopback TCP link. Pairing `fallback_addr` with a real Minecraft server provides full active-probe indistinguishability, and `max_upload_mbps` shapes sustained bulk uploads (Lane-2 only) to avoid anomalous sustained upstream bursts on game ports. Like any direct-VPS TCP protocol, `XMINE` does not bypass strict cloud-only/domain-whitelist networks (use `XDrop` for those).
+- **Active Probing & Decoy Discipline:** On HTTP/2 modes, any request with a missing/invalid `_sid` cookie, wrong path, expired timestamp, incomplete `POST`, or replay receives a uniform `404` / decoy response without body-length or timing oracles before `HTTP 200 OK` is ever emitted. Always host a realistic static site in `decoy_root` (confined via `os.OpenRoot`, or Nginx with `proxy_intercept_errors on`, `grpc_intercept_errors on`, `msie_padding off`, and `@decoy_404`).
 - **Cryptographic Caveats:** Data confidentiality and PQ key agreement follow CNSA 2.0 levels (`ML-KEM-1024`, 256-bit `PSK`, `HKDF-SHA384`, `AES-256-GCM`) hybridized with `X25519`. Static server authentication uses `X25519 + PSK` (not PQ signatures). Compromising the server's static private key `S_priv` allows passive correlation of the 4-byte masked `UserID` tag (H2) or 8-byte masked `UID` (XMINE) across handshakes.
 - **XDrop Operational Security:** Always provision separate least-privilege IAM keys for clients (no `ListBucket`, no `DeleteObject`) and configure a 1-day S3 Lifecycle Rule on the bucket prefix.
 

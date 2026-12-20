@@ -199,7 +199,7 @@ func TestPacketUpServerHTTPChunkDuplicateAndActiveProbingZeroOracle(t *testing.T
 		t.Fatalf("/random status = %d, want 404", baseResp.StatusCode)
 	}
 
-	// 3. Active-probing audit: garbage 40B _sid, foreign uplinkID, bad MAC,
+	// 3. Active-probing checks: garbage 40B _sid, foreign uplinkID, bad MAC,
 	//    and raw TCP incomplete body with Content-Length: 5000 (1 byte sent).
 	var junk [crypto.PacketUpPayloadLen]byte
 	_, _ = rand.Read(junk[:])

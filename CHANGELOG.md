@@ -2,6 +2,31 @@
 
 All notable changes to **xwall** are documented in this file.
 
+## [2.1.1] — 2026-12-20
+
+### Security
+- **HTTP/2 & Decoy Hardening:** Confined `decoy_root` static file serving with `os.OpenRoot` (blocking symlink/junction escapes); strengthened `decoy_url` reverse-proxy egress filtering with explicit `ResponseHeaderTimeout`, response body size limits, and full IPv6/IPv4-mapped SSRF CIDR blocks; enforced `allowPreGate` rate limiting on `packet-up` chunk `POST` requests carrying unknown 40-byte `_sid` tokens.
+- **`chromeH2Conn` RFC 9113 Hardening:** Capped `1xx` informational responses (`<= 5`), blocked 0-byte `CONTINUATION` frame floods (`h2MaxContinuations = 64`), enforced a `2 s` write deadline on control replies in `readLoop`, and enforced `forbidBody` on `HEAD`/`204`/`304` responses.
+- **`XMINE` Pre-Auth & Protocol Hardening:** Added pre-auth/DoS concurrency semaphores (`globalPreAuthSem = 512`, `maxPreAuthPerIP = 16`, `rsaDecryptSem`, `fallbackSem = 128`), switched `recordGateReplay` to a monotonic clock, enforced full `png.Decode` validation on `favicon_path`, tightened `PROXY v1` header parsing, and made DNS `_minecraft._tcp` SRV target validation fail-closed with CGNAT filtering.
+- **Crypto, Config & Control API Hardening:** Enforced strict `SeqNum < 2^23` bounds for `AES-128-GCM`, zeroized keys via `ClearKeys()` on rotated/killed links and `UserCredential.clearSecrets()`, enforced strict JSON decoding (`DisallowUnknownFields` + trailing-token rejection) across server/client/`XMINE` configs, rejected case-insensitive duplicate JSON keys in `POST /api/v1/users`, rejected Unicode Bidi/zero-width format characters (`unicode.Cf`) in URIs and `XMINE` strings, strengthened `validateKeyEntropy`/`validateAPIToken` with SHA-256-only initial snapshots, enforced unconditional `Is4In6()` checks before `Unmap()` on all paths, and omitted secret `Path`/`Prefix` values from startup logs.
+
+### Performance
+- Eliminated heap allocations in `VerifyXMineGate` (`0 B/op · 0 allocs/op`, `~2.38–2.41 µs/op` across 1 and 5,000 users).
+- Added `64 KiB` buffered reading in `XMINE` (`149.4 MiB/s` median, peak `160.9 MiB/s` on single-link loopback).
+- Added `4 × 16,375 B` burst batching in `chromeH2Conn` (preserving exact `16,401 B` TLS 1.3 records with zero split-tail records), pooled stream receive chunks (`chromeRecvChunkPool`), and reference-counted `packetUpBufPool` buffers for `packet-up` chunks (lifting warm `packet-up` bursts up to `91.8–103.0 MiB/s`).
+
+### Fixed
+- Fixed a race condition in `packetUpBufPool` where an early HTTP/2 `204`/`200` response could recycle a pooled `256 KiB` chunk buffer while `chromeH2Conn.writeRequestBody` was still transmitting `DATA` frames, and prevented single-stream write cancellation from poisoning sibling streams on the same `chromeH2Conn`.
+- Fixed `XMINE` `fallback_addr` relay to propagate true TCP half-close (`CloseWrite`), emit immediate `multiplayer.disconnect.incompatible` right after `Handshake`, proxy `Transfer (nextState = 3)` to `fallback_addr` when configured, and return `carrier.ErrPermanent` immediately when dialing an offline-mode Minecraft server.
+- Fixed `XDrop` `GDriveBackend` to wrap permanent errors in `ErrPermanentStorage`/`carrier.ErrPermanent`, fixed `isTransientNetErr` and `isPermanentStorageErr` to fail fast in a single dial on `tls_cert_sha256` pin mismatch, and wired `sleep_after` idle-to-`Sleep` transitions with immediate wake-on-send in `xdrop.Link`.
+- Fixed `chromeH2Conn.SetDoNotReuse()` to wake blocked `WaitStreamSlot` waiters promptly, fixed `uploadPacer` wakeup on `SetReadDeadline`, fixed FIFO tombstone refresh order on duplicate closes, and fixed UDP `ReadFrom` deadline/cancellation handling in `pkg/xwallclient` and `internal/mux`.
+
+### Changed
+- Upgraded `BufferedDownlink` adaptive `FlushPad` escalation from `4 KiB` to `16 KiB` when trailing interactive replies remain unacknowledged, and added dynamic `perUserRingLimit()` ring-memory fairness scaling in `internal/mux`.
+
+### Documentation
+- Synchronized `README.md`, `README.ru.md`, `docs/PROTOCOL.md`, `docs/PROTOCOL.ru.md`, `docs/BENCHMARKS.md`, `docs/BENCHMARKS.ru.md`, `SECURITY.md`, and regenerated all three benchmark SVG charts in `docs/assets/` for `v2.1.1`.
+
 ## [2.1.0] — 2026-12-18
 
 ### Added

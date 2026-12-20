@@ -461,7 +461,11 @@ func ParseSOCKS5UDPHeader(pkt []byte) (addrPrefix, payload []byte, ok bool) {
 			return nil, nil, false
 		}
 	case addrDomain:
-		host := strings.TrimSpace(string(addrPrefix[2 : 2+int(addrPrefix[1])]))
+		rawDomain := addrPrefix[2 : 2+int(addrPrefix[1])]
+		if hasInvalidSOCKS5DomainBytes(rawDomain) {
+			return nil, nil, false
+		}
+		host := string(rawDomain)
 		if addr, err := netip.ParseAddr(host); err == nil && addr.Is4In6() {
 			return nil, nil, false
 		}
@@ -471,6 +475,15 @@ func ParseSOCKS5UDPHeader(pkt []byte) (addrPrefix, payload []byte, ok bool) {
 		return nil, nil, false
 	}
 	return addrPrefix, payload, true
+}
+
+func hasInvalidSOCKS5DomainBytes(b []byte) bool {
+	for _, c := range b {
+		if c <= 0x20 || c == 0x7f {
+			return true
+		}
+	}
+	return false
 }
 
 // readSOCKS5Target reads the address and port for the given ATYP byte.
@@ -495,8 +508,11 @@ func readSOCKS5Target(br *bufio.Reader, atyp byte) (mux.Target, bool) {
 		if _, err := io.ReadFull(br, buf); err != nil {
 			return mux.Target{}, false
 		}
+		if hasInvalidSOCKS5DomainBytes(buf[:dlen]) {
+			return mux.Target{}, false
+		}
 		host := string(buf[:dlen])
-		if addr, perr := netip.ParseAddr(strings.TrimSpace(host)); perr == nil && addr.Is4In6() {
+		if addr, perr := netip.ParseAddr(host); perr == nil && addr.Is4In6() {
 			return mux.Target{}, false
 		}
 		return mux.Target{

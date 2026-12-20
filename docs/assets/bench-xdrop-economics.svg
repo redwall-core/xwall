@@ -1,11 +1,11 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 430" width="880" height="430" role="img" aria-label="xwall v2.1.0 XDrop S3 API Request Economics">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 430" width="880" height="430" role="img" aria-label="xwall v2.1.1 XDrop S3 API Request Economics">
   <rect x="0.5" y="0.5" width="879" height="429" rx="12" fill="#FFFFFF" stroke="#E2E8F0"/>
-  <text x="28" y="36" fill="#0F172A" font-family="Inter, Roboto, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="17" font-weight="700">xwall v2.1.0 — XDrop (S3) Request Economics</text>
+  <text x="28" y="36" fill="#0F172A" font-family="Inter, Roboto, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="17" font-weight="700">xwall v2.1.1 — XDrop (S3) Request Economics</text>
   <text x="28" y="56" fill="#475569" font-family="Inter, Roboto, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12">preset="balanced" (512 KiB segments, 10 s sleep_poll) · discovery_mode="auto" (GET &lt;= 10 users, LIST &gt; 10)</text>
 
   <rect x="24" y="76" width="404" height="278" rx="10" fill="#FAFBFC" stroke="#E2E8F0"/>
   <text x="40" y="100" fill="#0F172A" font-family="Inter, Roboto, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="13" font-weight="700">Data Plane: 4 MiB DL + 2 MiB UL (6 MiB total)</text>
-  <text x="40" y="116" fill="#64748B" font-family="Inter, Roboto, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Measured total: 109 S3 ops (AsyncStorage ACK coalescing)</text>
+  <text x="40" y="116" fill="#64748B" font-family="Inter, Roboto, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11">Measured total: 108 S3 ops (AsyncStorage ACK coalescing)</text>
   <text x="88.0" y="150.0" text-anchor="end" fill="#0F172A" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700">LIST</text>
   <rect x="100.0" y="136.0" width="4" height="20" rx="2" fill="#0D9488"/>
   <text x="112.0" y="150.0" fill="#0F766E" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700">0</text>
@@ -15,13 +15,13 @@
   <text x="120.0" y="200.0" fill="#0F172A" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700">4</text>
   <text x="100.0" y="218.0" fill="#64748B" font-family="Inter, Roboto, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10.5">4 batched DeleteObjects</text>
   <text x="88.0" y="250.0" text-anchor="end" fill="#0F172A" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700">PUT</text>
-  <rect x="100.0" y="236.0" width="102.0" height="20" rx="4" fill="#3F51B5"/>
-  <text x="210.0" y="250.0" fill="#0F172A" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700">34</text>
-  <text x="100.0" y="268.0" fill="#64748B" font-family="Inter, Roboto, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10.5">15 cli + 19 srv (ACK coalescing)</text>
+  <rect x="100.0" y="236.0" width="105.0" height="20" rx="4" fill="#3F51B5"/>
+  <text x="213.0" y="250.0" fill="#0F172A" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700">35</text>
+  <text x="100.0" y="268.0" fill="#64748B" font-family="Inter, Roboto, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10.5">16 cli + 19 srv (ACK coalescing)</text>
   <text x="88.0" y="300.0" text-anchor="end" fill="#0F172A" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700">GET</text>
-  <rect x="100.0" y="286.0" width="213.0" height="20" rx="4" fill="#2563EB"/>
-  <text x="321.0" y="300.0" fill="#0F172A" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700">71</text>
-  <text x="100.0" y="318.0" fill="#64748B" font-family="Inter, Roboto, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10.5">71 segment fetches</text>
+  <rect x="100.0" y="286.0" width="207.0" height="20" rx="4" fill="#2563EB"/>
+  <text x="315.0" y="300.0" fill="#0F172A" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700">69</text>
+  <text x="100.0" y="318.0" fill="#64748B" font-family="Inter, Roboto, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10.5">69 segment fetches</text>
 
   <rect x="444" y="76" width="412" height="278" rx="10" fill="#FAFBFC" stroke="#E2E8F0"/>
   <text x="460" y="100" fill="#0F172A" font-family="Inter, Roboto, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="13" font-weight="700">24h Idle Server Discovery (calls / day)</text>

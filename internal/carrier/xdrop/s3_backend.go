@@ -54,7 +54,17 @@ func isTransientNetErr(err error) bool {
 	if err == nil {
 		return false
 	}
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, carrier.ErrPermanent) {
+		return false
+	}
+	var (
+		unknownAuth x509.UnknownAuthorityError
+		certInvalid x509.CertificateInvalidError
+		hostErr     x509.HostnameError
+		sysRootsErr x509.SystemRootsError
+	)
+	if errors.As(err, &unknownAuth) || errors.As(err, &certInvalid) ||
+		errors.As(err, &hostErr) || errors.As(err, &sysRootsErr) {
 		return false
 	}
 	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {

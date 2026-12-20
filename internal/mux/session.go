@@ -48,8 +48,10 @@ const (
 	defaultBufferedMinStallTimeout = 10 * time.Second
 	defaultBufferedMaxStallTimeout = 16 * time.Second
 	bufferedDownlinkFlushBytes     = 4096
+	bufferedDownlinkEscalateBytes  = 16384
 	bufferedDownlinkMinFlushDelay  = 250 * time.Millisecond
 	bufferedDownlinkMaxFlushDelay  = 400 * time.Millisecond
+	bufferedDownlinkEscalateDelay  = 600 * time.Millisecond
 	defaultPoolDialStagger         = 600 * time.Millisecond
 	defaultSessionIdleTimeout      = 300 * time.Second
 	defaultIdlePoolTimeout         = 120 * time.Second
@@ -975,6 +977,10 @@ func (s *Session) Close() error {
 	remFlows := make([]*UDPFlow, 0, len(s.udpFlows))
 	for _, flow := range s.udpFlows {
 		remFlows = append(remFlows, flow)
+	}
+	for _, w := range writers {
+		w.sc.sealer.ClearKeys()
+		w.sc.opener.ClearKeys()
 	}
 	for _, sc := range s.links {
 		sc.sealer.ClearKeys()
@@ -2201,6 +2207,20 @@ func (s *Session) recordClosedStreamLocked(id uint32, reason byte, nowNs int64) 
 			reason:    reason,
 			expiresNs: nowNs + int64(closedStreamTTL),
 		}
+		// Move existing ID to the tail so FIFO head remains the oldest expiration.
+		for i := 0; i < s.closedCount; i++ {
+			idx := (s.closedHead + i) % maxClosedStreamEntries
+			if s.closedRing[idx] == id {
+				for j := i; j < s.closedCount-1; j++ {
+					dst := (s.closedHead + j) % maxClosedStreamEntries
+					src := (s.closedHead + j + 1) % maxClosedStreamEntries
+					s.closedRing[dst] = s.closedRing[src]
+				}
+				tail := (s.closedHead + s.closedCount - 1) % maxClosedStreamEntries
+				s.closedRing[tail] = id
+				break
+			}
+		}
 		return
 	}
 	if s.closedCount == maxClosedStreamEntries {
@@ -2671,6 +2691,7 @@ func acquireBatchBuffer(maxBatchBytes int) (slice []byte, release func()) {
 func (s *Session) readerLoop(sc *linkConn) {
 	defer s.wg.Done()
 	defer close(sc.readerDone)
+	defer sc.opener.ClearKeys()
 	maxBatch := sc.caps.MaxBatchBytes
 	if maxBatch <= crypto.EnvelopeOverhead {
 		maxBatch = crypto.DefaultMaxBatchBytes
@@ -2880,6 +2901,11 @@ func (s *Session) dispatchFrames(sc *linkConn, frames []byte, nowNs int64) bool 
 func (s *Session) writerLoop(sc *linkConn) {
 	defer s.wg.Done()
 	defer close(sc.writerDone)
+	defer func() {
+		if sc.dead.Load() || sc.sealerBroken.Load() || !s.isClosed() {
+			sc.sealer.ClearKeys()
+		}
+	}()
 	defer sc.queue.discardAll()
 
 	maxBatch := sc.caps.MaxBatchBytes
@@ -2902,7 +2928,50 @@ func (s *Session) writerLoop(sc *linkConn) {
 	defer coalesceTimer.Stop()
 	bufferedSmallBytes := 0
 	lastSmallWriteNs := int64(0)
+	flushPadStage := 0
+	lastFlushPadNs := int64(0)
+	flushPadUnackedNs := int64(0)
 	needServerFlushPad := !s.isClient && sc.caps.BufferedDownlink
+
+	resetFlushPad := func() {
+		bufferedSmallBytes = 0
+		lastSmallWriteNs = 0
+		flushPadStage = 0
+		lastFlushPadNs = 0
+		flushPadUnackedNs = 0
+	}
+
+	sendFlushPadBytes := func(targetBytes int) (int, bool) {
+		sent := 0
+		for sent < targetBytes {
+			padEnv, perr := crypto.SealEnvelopeFlushPad(sc.sealer, targetBytes-sent, maxBatch, envBuf)
+			if perr != nil {
+				if errors.Is(perr, crypto.ErrNonceExhausted) || errors.Is(perr, crypto.ErrRecordLimitReached) {
+					s.recordNonceExhausted()
+				}
+				s.killLink(sc)
+				return sent, false
+			}
+			sendCtx, cancelSend := context.WithTimeout(s.ctx, writeTimeout)
+			sc.writeInFlightSinceNs.Store(monoNowNs())
+			s.wakeWatch()
+			serr := sc.link.SendBatch(sendCtx, padEnv)
+			sc.writeInFlightSinceNs.Store(0)
+			cancelSend()
+			if serr != nil {
+				sc.sealerBroken.Store(true)
+				s.killLink(sc)
+				return sent, false
+			}
+			sc.bytesOut.Add(int64(len(padEnv)))
+			if s.userStats != nil {
+				s.userStats.bytesOut.Add(int64(len(padEnv)))
+			}
+			sc.lastWriteNs.Store(monoNowNs())
+			sent += len(padEnv)
+		}
+		return sent, true
+	}
 
 	for {
 		if sc.dead.Load() {
@@ -2929,67 +2998,93 @@ func (s *Session) writerLoop(sc *linkConn) {
 				return
 			default:
 			}
-			if wait < 0 && needServerFlushPad && bufferedSmallBytes > 0 &&
+			if wait < 0 && needServerFlushPad && (bufferedSmallBytes > 0 || flushPadStage == 1) &&
 				(sc.sealer.Limit() == 0 || sc.sealer.Seq()+64 < sc.sealer.Limit()) {
 				// If the peer has already acknowledged our downlink writes,
 				// the downlink is flowing and not stuck in a size-based edge
 				// buffer; skip FlushPad to avoid wire bloat.
-				if sc.firstUnackedWriteNs.Load() == 0 {
-					bufferedSmallBytes = 0
-					lastSmallWriteNs = 0
+				unackedNs := sc.firstUnackedWriteNs.Load()
+				if unackedNs == 0 {
+					resetFlushPad()
 				} else {
-					flushDelay := adaptiveBufferedFlushDelay(time.Duration(sc.srttNs.Load()))
-					if elapsed := time.Duration(monoNowNs() - lastSmallWriteNs); elapsed < flushDelay {
-						coalesceTimer.Reset(flushDelay - elapsed)
-						select {
-						case <-sc.queue.notify:
-							coalesceTimer.Stop()
-							continue
-						case <-s.done:
-							coalesceTimer.Stop()
-							if !sc.dead.Load() && sc.wantCloseNotify.Load() {
-								s.sendCloseNotify(sc, envBuf)
-							}
-							return
-						case <-coalesceTimer.C:
-						}
+					if flushPadStage == 1 && unackedNs != flushPadUnackedNs {
+						flushPadStage = 0
 					}
-					if sc.dead.Load() || sc.queue.isClosed() {
+					if flushPadStage == 0 && bufferedSmallBytes > 0 {
+						flushDelay := adaptiveBufferedFlushDelay(time.Duration(sc.srttNs.Load()))
+						if elapsed := time.Duration(monoNowNs() - lastSmallWriteNs); elapsed < flushDelay {
+							coalesceTimer.Reset(flushDelay - elapsed)
+							select {
+							case <-sc.queue.notify:
+								coalesceTimer.Stop()
+								continue
+							case <-s.done:
+								coalesceTimer.Stop()
+								if !sc.dead.Load() && sc.wantCloseNotify.Load() {
+									s.sendCloseNotify(sc, envBuf)
+								}
+								return
+							case <-coalesceTimer.C:
+							}
+						}
+						if sc.dead.Load() || sc.queue.isClosed() {
+							continue
+						}
+						unackedNs = sc.firstUnackedWriteNs.Load()
+						if unackedNs == 0 {
+							resetFlushPad()
+							continue
+						}
+						targetPad := bufferedDownlinkFlushBytes - bufferedSmallBytes
+						if targetPad < 1 {
+							targetPad = 1
+						}
+						sent, ok := sendFlushPadBytes(targetPad)
+						if !ok {
+							return
+						}
+						bufferedSmallBytes += sent
+						flushPadStage = 1
+						lastFlushPadNs = monoNowNs()
+						flushPadUnackedNs = unackedNs
 						continue
 					}
-					if sc.firstUnackedWriteNs.Load() == 0 {
+					if flushPadStage == 1 {
+						if elapsed := time.Duration(monoNowNs() - lastFlushPadNs); elapsed < bufferedDownlinkEscalateDelay {
+							coalesceTimer.Reset(bufferedDownlinkEscalateDelay - elapsed)
+							select {
+							case <-sc.queue.notify:
+								coalesceTimer.Stop()
+								continue
+							case <-s.done:
+								coalesceTimer.Stop()
+								if !sc.dead.Load() && sc.wantCloseNotify.Load() {
+									s.sendCloseNotify(sc, envBuf)
+								}
+								return
+							case <-coalesceTimer.C:
+							}
+						}
+						if sc.dead.Load() || sc.queue.isClosed() {
+							continue
+						}
+						unackedNs = sc.firstUnackedWriteNs.Load()
+						if unackedNs == 0 || unackedNs != flushPadUnackedNs {
+							resetFlushPad()
+							continue
+						}
+						targetPad := bufferedDownlinkEscalateBytes - bufferedSmallBytes
+						if targetPad < bufferedDownlinkFlushBytes {
+							targetPad = bufferedDownlinkFlushBytes
+						}
+						if _, ok := sendFlushPadBytes(targetPad); !ok {
+							return
+						}
+						flushPadStage = 2
 						bufferedSmallBytes = 0
 						lastSmallWriteNs = 0
 						continue
 					}
-					targetPad := bufferedDownlinkFlushBytes - bufferedSmallBytes
-					bufferedSmallBytes = 0
-					lastSmallWriteNs = 0
-					padEnv, perr := crypto.SealEnvelopeFlushPad(sc.sealer, targetPad, maxBatch, envBuf)
-					if perr != nil {
-						if errors.Is(perr, crypto.ErrNonceExhausted) || errors.Is(perr, crypto.ErrRecordLimitReached) {
-							s.recordNonceExhausted()
-						}
-						s.killLink(sc)
-						return
-					}
-					sendCtx, cancelSend := context.WithTimeout(s.ctx, writeTimeout)
-					sc.writeInFlightSinceNs.Store(monoNowNs())
-					s.wakeWatch()
-					serr := sc.link.SendBatch(sendCtx, padEnv)
-					sc.writeInFlightSinceNs.Store(0)
-					cancelSend()
-					if serr != nil {
-						sc.sealerBroken.Store(true)
-						s.killLink(sc)
-						return
-					}
-					sc.bytesOut.Add(int64(len(padEnv)))
-					if s.userStats != nil {
-						s.userStats.bytesOut.Add(int64(len(padEnv)))
-					}
-					sc.lastWriteNs.Store(monoNowNs())
-					continue
 				}
 			}
 			if wait < 0 {
@@ -3075,15 +3170,17 @@ func (s *Session) writerLoop(sc *linkConn) {
 		}
 		nowNs := monoNowNs()
 		if needServerFlushPad {
-			if len(envelope) >= bufferedDownlinkFlushBytes {
-				bufferedSmallBytes = 0
-				lastSmallWriteNs = 0
+			if len(envelope) >= bufferedDownlinkEscalateBytes {
+				resetFlushPad()
 			} else if hasData {
 				bufferedSmallBytes += len(envelope)
 				lastSmallWriteNs = nowNs
-				if bufferedSmallBytes >= bufferedDownlinkFlushBytes {
-					bufferedSmallBytes = 0
-					lastSmallWriteNs = 0
+				if bufferedSmallBytes >= bufferedDownlinkEscalateBytes {
+					resetFlushPad()
+				} else if bufferedSmallBytes >= bufferedDownlinkFlushBytes && flushPadStage == 0 {
+					flushPadStage = 1
+					lastFlushPadNs = nowNs
+					flushPadUnackedNs = sc.firstUnackedWriteNs.Load()
 				}
 			}
 		}
@@ -3121,7 +3218,7 @@ func (s *Session) writerLoop(sc *linkConn) {
 						if sc.draining.CompareAndSwap(false, true) {
 							s.signalReplenish()
 						}
-						if seq >= lim {
+						if seq >= lim-1 {
 							sc.wantCloseNotify.Store(true)
 							s.sendCloseNotify(sc, envBuf)
 							s.killLink(sc)
@@ -4402,6 +4499,7 @@ type ServerRegistry struct {
 	activeSockets        atomic.Int64
 	activeUDPFlows       atomic.Int64
 	activeStreams        atomic.Int64
+	activeUsers          atomic.Int64
 	multiUser            atomic.Bool
 	closed               bool
 	wg                   sync.WaitGroup
@@ -4530,6 +4628,7 @@ func (r *ServerRegistry) DetachUserSessions(name string, removeStats bool) []*Se
 		}
 	}
 	delete(r.userSessions, name)
+	r.activeUsers.Store(int64(len(r.userSessions)))
 	if removeStats {
 		delete(r.userStats, name)
 		r.multiUser.Store(len(r.userStats) > 1)
@@ -4660,7 +4759,20 @@ func (r *ServerRegistry) perUserRingLimit() int64 {
 	if r.maxMemoryBytes <= 0 {
 		return 0
 	}
-	return r.maxMemoryBytes / 2
+	half := r.maxMemoryBytes / 2
+	users := r.activeUsers.Load()
+	if users < 2 {
+		users = 2
+	}
+	lim := r.maxMemoryBytes / users
+	const minPerUserRing = int64(2 << 20) // 2 MiB
+	if lim < minPerUserRing {
+		lim = minPerUserRing
+	}
+	if lim > half {
+		lim = half
+	}
+	return lim
 }
 
 // TryReserveRingBytesForUser reserves n bytes against global and per-user ring budgets.
@@ -4986,6 +5098,7 @@ func (r *ServerRegistry) AttachLink(lnk carrier.Link, sealer *crypto.Sealer, ope
 		}
 		r.sessions[key] = sess
 		r.userSessions[userName]++
+		r.activeUsers.Store(int64(len(r.userSessions)))
 		sess.wg.Add(2)
 		go sess.ackScanner()
 		go sess.watchdog()
@@ -5008,6 +5121,7 @@ func (r *ServerRegistry) AttachLink(lnk carrier.Link, sealer *crypto.Sealer, ope
 				} else {
 					delete(r.userSessions, userName)
 				}
+				r.activeUsers.Store(int64(len(r.userSessions)))
 				shouldClose = true
 			}
 			r.mu.Unlock()
@@ -5028,6 +5142,20 @@ func (r *ServerRegistry) recordClosedSessionLocked(key sessionKey, nowNs int64) 
 	exp := nowNs + int64(closedSessionTombstoneTTL)
 	if _, exists := r.closedSessions[key]; exists {
 		r.closedSessions[key] = exp
+		// Move existing key to the tail so FIFO head remains the oldest expiration.
+		for i := 0; i < r.closedSessCount; i++ {
+			idx := (r.closedSessHead + i) % maxClosedSessionTombstones
+			if r.closedSessRing[idx] == key {
+				for j := i; j < r.closedSessCount-1; j++ {
+					dst := (r.closedSessHead + j) % maxClosedSessionTombstones
+					src := (r.closedSessHead + j + 1) % maxClosedSessionTombstones
+					r.closedSessRing[dst] = r.closedSessRing[src]
+				}
+				tail := (r.closedSessHead + r.closedSessCount - 1) % maxClosedSessionTombstones
+				r.closedSessRing[tail] = key
+				break
+			}
+		}
 		return
 	}
 	if r.closedSessCount == maxClosedSessionTombstones {
@@ -5079,6 +5207,7 @@ func (r *ServerRegistry) closeSessionByPeerAsync(sess *Session) {
 		} else {
 			delete(r.userSessions, sess.userName)
 		}
+		r.activeUsers.Store(int64(len(r.userSessions)))
 	}
 	r.wg.Add(1)
 	r.mu.Unlock()
@@ -5155,6 +5284,7 @@ func (r *ServerRegistry) reapOnce(nowNs int64) {
 			} else {
 				delete(r.userSessions, id.user)
 			}
+			r.activeUsers.Store(int64(len(r.userSessions)))
 			expired = append(expired, sess)
 		}
 	}
@@ -5181,6 +5311,7 @@ func (r *ServerRegistry) Close() error {
 	}
 	r.sessions = make(map[sessionKey]*Session)
 	clear(r.userSessions)
+	r.activeUsers.Store(0)
 	r.mu.Unlock()
 	for _, sess := range all {
 		_ = sess.Close()

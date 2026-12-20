@@ -232,10 +232,10 @@ func (s *ServerContext) VerifyHeaderGateWithRole(token, path string, now time.Ti
 	s.usersMu.RUnlock()
 	defer func() {
 		for i := range stackCands {
-			clear(stackCands[i].PSK[:])
+			stackCands[i].clearSecrets()
 		}
 		for i := range candidates {
-			clear(candidates[i].PSK[:])
+			candidates[i].clearSecrets()
 		}
 	}()
 

@@ -270,13 +270,39 @@ func TestConfigRejectsWeakPSK(t *testing.T) {
 		})
 	}
 
-	// Boundary: 12 distinct bytes succeeds DecodePSK.
+	// Weak patterns that must be rejected:
+	// 1. 12 distinct bytes (< 16)
+	weak12 := make([]byte, crypto.PSKLen)
+	for i := range weak12 {
+		weak12[i] = byte(i % 12)
+	}
+	if _, err := DecodePSK(enc.EncodeToString(weak12)); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("DecodePSK accepted 12-distinct-byte PSK: %v", err)
+	}
+	// 2. Long zero run (21x 0x00 || 0x01..0x0b)
+	zeroRun := make([]byte, crypto.PSKLen)
+	for i := 21; i < crypto.PSKLen; i++ {
+		zeroRun[i] = byte(i - 20)
+	}
+	if _, err := DecodePSK(enc.EncodeToString(zeroRun)); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("DecodePSK accepted zero-run PSK: %v", err)
+	}
+	// 3. Constant arithmetic progression (0x00..0x1f)
+	seqKey := make([]byte, crypto.PSKLen)
+	for i := range seqKey {
+		seqKey[i] = byte(i)
+	}
+	if _, err := DecodePSK(enc.EncodeToString(seqKey)); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("DecodePSK accepted sequential PSK: %v", err)
+	}
+
+	// Boundary: 16 distinct non-sequential bytes without long zero run succeeds DecodePSK.
 	okBytes := make([]byte, crypto.PSKLen)
 	for i := range okBytes {
-		okBytes[i] = byte(i % 12)
+		okBytes[i] = byte(1 + (i % 16))
 	}
 	if _, err := DecodePSK(enc.EncodeToString(okBytes)); err != nil {
-		t.Fatalf("DecodePSK rejected 12-distinct-byte boundary PSK: %v", err)
+		t.Fatalf("DecodePSK rejected 16-distinct-byte boundary PSK: %v", err)
 	}
 }
 

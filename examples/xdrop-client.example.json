@@ -1,5 +1,4 @@
 {
-  "_comment": "pool_size defaults to 1 for transport=xdrop (halves S3 API traffic and avoids knock overwrite in get mode). Use discovery_mode='list' when multiple devices share one PSK.",
   "socks5_listen": "127.0.0.1:10808",
   "transport": "xdrop",
   "server_pub_key": "REPLACE_WITH_XWALL_KEYGEN_PUBLIC_KEY",

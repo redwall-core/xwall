@@ -106,9 +106,15 @@ func newXMineLink(
 	if err != nil {
 		return nil, fmt.Errorf("xwall xmine: rx aes: %w", err)
 	}
-	var src io.Reader = conn
+	var src io.Reader
 	if br != nil && br.Buffered() > 0 {
-		src = br
+		if br.Size() < 64<<10 {
+			src = bufio.NewReaderSize(br, 64<<10)
+		} else {
+			src = br
+		}
+	} else {
+		src = bufio.NewReaderSize(conn, 64<<10)
 	}
 	return &xmineLink{
 		id:             id,

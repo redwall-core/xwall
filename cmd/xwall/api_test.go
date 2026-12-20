@@ -896,7 +896,7 @@ func TestSIGHUPReloadWarnsRestartOnlyFields(t *testing.T) {
 	}
 	privB64 := base64.RawURLEncoding.EncodeToString(priv)
 	pskAlice, pskAliceB64 := mustGenPSK(t)
-	newToken := strings.Repeat("B", 40)
+	newToken := "B1c2D3e4F5g6H7i8J9k0L1m2N3o4P5q6R7s8T9u0"
 	maxMemoryOld := 256
 	maxMemoryNew := 512
 
@@ -942,7 +942,7 @@ func TestSIGHUPReloadWarnsRestartOnlyFields(t *testing.T) {
 	var logBuf bytes.Buffer
 	oldLogWriter := log.Writer()
 	log.SetOutput(&logBuf)
-	reloadErr := reloadServerUsers(cfgFile, initialCfg, srvCtx, registry, nil, &sync.Mutex{})
+	reloadErr := reloadServerUsers(cfgFile, snapshotInitialServerConfig(initialCfg), srvCtx, registry, nil, &sync.Mutex{})
 	log.SetOutput(oldLogWriter)
 	if reloadErr != nil {
 		t.Fatalf("reloadServerUsers failed: %v", reloadErr)
@@ -1015,7 +1015,7 @@ func TestReloadServerUsersWarnsOnXDropChange(t *testing.T) {
 	var logBuf bytes.Buffer
 	oldLogWriter := log.Writer()
 	log.SetOutput(&logBuf)
-	reloadErr := reloadServerUsers(cfgFile, initialCfg, srvCtx, registry, nil, &sync.Mutex{})
+	reloadErr := reloadServerUsers(cfgFile, snapshotInitialServerConfig(initialCfg), srvCtx, registry, nil, &sync.Mutex{})
 	log.SetOutput(oldLogWriter)
 	if reloadErr != nil {
 		t.Fatalf("reloadServerUsers failed: %v", reloadErr)

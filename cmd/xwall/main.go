@@ -263,6 +263,14 @@ func runServer(ctx context.Context, args []string) error {
 	for i := range cfg.UserCredentials {
 		clear(cfg.UserCredentials[i].PSK[:])
 	}
+	initSnap := snapshotInitialServerConfig(cfg)
+	apiToken := cfg.APIToken
+	cfg.PrivateKey = ""
+	cfg.PSK = ""
+	cfg.APIToken = ""
+	for i := range cfg.Users {
+		cfg.Users[i].PSK = ""
+	}
 
 	runCtx, cancelRun := context.WithCancel(ctx)
 	defer cancelRun()
@@ -368,7 +376,7 @@ func runServer(ctx context.Context, args []string) error {
 	}
 
 	adminMu := &sync.Mutex{}
-	startSIGHUPReloader(runCtx, *cfgPath, cfg, srvCtx, registry, h2Srv, adminMu)
+	startSIGHUPReloader(runCtx, *cfgPath, initSnap, srvCtx, registry, h2Srv, adminMu)
 
 	var lc net.ListenConfig
 	lc.KeepAlive = -1
@@ -406,7 +414,7 @@ func runServer(ctx context.Context, args []string) error {
 			_ = registry.Close()
 			return fmt.Errorf("listen api %s: %w", cfg.APIListen, aerr)
 		}
-		apiSrv = newControlAPIHTTPServer(srvCtx, registry, cfg.APIToken, adminMu)
+		apiSrv = newControlAPIHTTPServer(srvCtx, registry, apiToken, adminMu)
 		log.Printf("xwall control API listening on http://%s/api/v1/", apiLn.Addr())
 		go func() {
 			if herr := apiSrv.Serve(apiLn); herr != nil && !errors.Is(herr, http.ErrServerClosed) && runCtx.Err() == nil {
@@ -417,11 +425,11 @@ func runServer(ctx context.Context, args []string) error {
 
 	switch {
 	case xdropLn != nil:
-		log.Printf("xwall v2 server starting (transport=xdrop, backend=%s, prefix=%s)", cfg.XDrop.Backend, cfg.XDrop.Prefix)
+		log.Printf("xwall v2 server starting (transport=xdrop, backend=%s)", cfg.XDrop.Backend)
 	case xmineSrv != nil:
 		log.Printf("xwall v2 server starting on %s (transport=xmine, proto=%d, version=%s)", cfg.Listen, cfg.XMine.ProtocolVersion, cfg.XMine.VersionName)
 	default:
-		log.Printf("xwall v2 server starting on %s (transport=%s, path=%s)", cfg.Listen, cfg.Transport, cfg.Path)
+		log.Printf("xwall v2 server starting on %s (transport=%s)", cfg.Listen, cfg.Transport)
 	}
 	errCh := make(chan error, 1)
 	go func() {

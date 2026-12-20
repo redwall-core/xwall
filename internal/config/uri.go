@@ -342,8 +342,8 @@ func validateURIFragment(frag string) error {
 		return fmt.Errorf("fragment exceeds %d characters", maxURIFragmentRunes)
 	}
 	for _, r := range frag {
-		if unicode.IsControl(r) {
-			return fmt.Errorf("fragment contains control character U+%04X", r)
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+			return fmt.Errorf("fragment contains control or format character U+%04X", r)
 		}
 	}
 	return nil

@@ -250,12 +250,14 @@ type Stream struct {
 	pendingDataBytes int64
 	pendingCtrlBytes int64
 
-	readNotify  chan struct{}
-	writeNotify chan struct{}
-	resetCh     chan struct{}
-	resetClosed bool
+	readNotify     chan struct{}
+	readDeadlineCh chan struct{}
+	writeNotify    chan struct{}
+	resetCh        chan struct{}
+	resetClosed    bool
 
 	readDeadline      time.Time
+	readDeadlineNs    atomic.Int64
 	writeDeadline     time.Time
 	countedInRegistry bool
 	regReleaseOnce    sync.Once
@@ -427,6 +429,7 @@ func newStreamPreReserved(sess *Session, id uint32, target Target, targetAddr []
 		rxBits:          acquireBits(initialRingSize),
 		firstRXReserved: true,
 		readNotify:      make(chan struct{}, 1),
+		readDeadlineCh:  make(chan struct{}, 1),
 		writeNotify:     make(chan struct{}, 1),
 		resetCh:         make(chan struct{}),
 	}
@@ -847,25 +850,48 @@ func (s *Stream) allowRXResizeLocked(need, dataLen int) bool {
 
 // ---- application interface ----
 
-// SetDeadline sets both the read and write deadlines on the stream.
+func encodeDeadlineNs(t time.Time) int64 {
+	if t.IsZero() {
+		return 0
+	}
+	ns := t.UnixNano()
+	if ns <= 0 {
+		return 1
+	}
+	return ns
+}
+
+func (s *Stream) signalReadDeadline() {
+	if s.readDeadlineCh == nil {
+		return
+	}
+	select {
+	case s.readDeadlineCh <- struct{}{}:
+	default:
+	}
+}
+
 // SetDeadline sets both the read and write deadlines on the stream.
 func (s *Stream) SetDeadline(t time.Time) error {
 	s.mu.Lock()
 	s.readDeadline = t
+	s.readDeadlineNs.Store(encodeDeadlineNs(t))
 	s.writeDeadline = t
 	s.mu.Unlock()
 	s.signalRead()
+	s.signalReadDeadline()
 	s.signalWrite()
 	return nil
 }
 
 // SetReadDeadline sets the read deadline on the stream.
-// SetReadDeadline sets the read deadline on the stream.
 func (s *Stream) SetReadDeadline(t time.Time) error {
 	s.mu.Lock()
 	s.readDeadline = t
+	s.readDeadlineNs.Store(encodeDeadlineNs(t))
 	s.mu.Unlock()
 	s.signalRead()
+	s.signalReadDeadline()
 	return nil
 }
 
@@ -1124,7 +1150,7 @@ func (s *Stream) Read(p []byte) (int, error) {
 				return n, nil
 			}
 			s.mu.Unlock()
-			s.sess.uploadPacer.wait(s.sess.done, dl, n)
+			s.sess.uploadPacer.waitDynamic(s.sess.done, s.readDeadlineCh, &s.readDeadlineNs, dl, n)
 			s.mu.Lock()
 			s.pumpRXLocked()
 			rx, resumeTruncated := s.truncResumeLocked(time.Now())

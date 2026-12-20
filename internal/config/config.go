@@ -1,12 +1,14 @@
 package config
 
 import (
+	"bytes"
 	"crypto/ecdh"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net"
 	"net/netip"
@@ -396,7 +398,7 @@ func (x *XMineServerConfig) UnmarshalJSON(data []byte) error {
 		RawProto *int `json:"protocol_version"`
 	}
 	raw.alias = (*alias)(x)
-	if err := json.Unmarshal(data, &raw); err != nil {
+	if err := decodeStrictJSON(data, &raw); err != nil {
 		return err
 	}
 	if raw.RawProto != nil {
@@ -470,7 +472,7 @@ func (x *XMineClientConfig) UnmarshalJSON(data []byte) error {
 		RawProto *int `json:"protocol_version"`
 	}
 	raw.alias = (*alias)(x)
-	if err := json.Unmarshal(data, &raw); err != nil {
+	if err := decodeStrictJSON(data, &raw); err != nil {
 		return err
 	}
 	if raw.RawProto != nil {
@@ -546,7 +548,7 @@ func validateXMineUploadMbps(field string, v float64) error {
 
 func containsControlChars(s string) bool {
 	for _, r := range s {
-		if unicode.IsControl(r) {
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
 			return true
 		}
 	}
@@ -555,7 +557,7 @@ func containsControlChars(s string) bool {
 
 func containsControlCharsExceptLF(s string) bool {
 	for _, r := range s {
-		if unicode.IsControl(r) && r != '\n' {
+		if (unicode.IsControl(r) && r != '\n') || unicode.Is(unicode.Cf, r) {
 			return true
 		}
 	}
@@ -770,6 +772,22 @@ func (c *ClientConfig) CarrierMode() crypto.CarrierMode {
 	return crypto.CarrierH2Stream
 }
 
+func decodeStrictJSON(data []byte, dst any) error {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		if err == nil {
+			return errors.New("unexpected trailing JSON data")
+		}
+		return err
+	}
+	return nil
+}
+
 // LoadServerConfig reads, parses, applies defaults to, and validates a JSON
 // server configuration file.
 func LoadServerConfig(path string) (*ServerConfig, error) {
@@ -778,7 +796,7 @@ func LoadServerConfig(path string) (*ServerConfig, error) {
 		return nil, fmt.Errorf("read server config: %w", err)
 	}
 	var cfg ServerConfig
-	if err := json.Unmarshal(data, &cfg); err != nil {
+	if err := decodeStrictJSON(data, &cfg); err != nil {
 		return nil, fmt.Errorf("parse server config: %w", err)
 	}
 	if err := cfg.Validate(); err != nil {
@@ -795,7 +813,7 @@ func LoadClientConfig(path string) (*ClientConfig, error) {
 		return nil, fmt.Errorf("read client config: %w", err)
 	}
 	var cfg ClientConfig
-	if err := json.Unmarshal(data, &cfg); err != nil {
+	if err := decodeStrictJSON(data, &cfg); err != nil {
 		return nil, fmt.Errorf("parse client config: %w", err)
 	}
 	if err := cfg.Validate(); err != nil {
@@ -844,6 +862,9 @@ func (c *ServerConfig) Validate() error {
 		if c.XMine != nil {
 			return fmt.Errorf("%w: xmine block requires transport \"xmine\"", ErrInvalidConfig)
 		}
+		if c.Path != "" || c.SplitPath != "" || c.TLSCert != "" || c.TLSKey != "" || c.DecoyURL != "" || c.DecoyRoot != "" {
+			return fmt.Errorf("%w: HTTP/2 fields (path, split_path, tls_cert, tls_key, decoy_url, decoy_root) are not allowed with transport \"xdrop\"", ErrInvalidConfig)
+		}
 		if err := c.XDrop.Validate(); err != nil {
 			return err
 		}
@@ -859,6 +880,9 @@ func (c *ServerConfig) Validate() error {
 		}
 		if c.Path != "" || c.SplitPath != "" {
 			return fmt.Errorf("%w: path and split_path are not used with transport \"xmine\"", ErrInvalidConfig)
+		}
+		if c.DecoyURL != "" || c.DecoyRoot != "" {
+			return fmt.Errorf("%w: decoy_url and decoy_root are not used with transport \"xmine\"", ErrInvalidConfig)
 		}
 		if c.XDrop != nil {
 			return fmt.Errorf("%w: xdrop block requires transport \"xdrop\"", ErrInvalidConfig)
@@ -1046,6 +1070,11 @@ func (c *ClientConfig) Validate() error {
 	case "xdrop":
 		if c.XMine != nil {
 			return fmt.Errorf("%w: xmine block requires transport \"xmine\"", ErrInvalidConfig)
+		}
+		if c.Path != "" || c.SplitPath != "" || c.SNI != "" || c.ServerAddr != "" || c.H2Mode != "" ||
+			c.DownlinkAddr != "" || c.DownlinkSNI != "" || c.TLSCertSHA256 != "" || c.DownlinkTLSCertSHA256 != "" ||
+			c.H2Streams != 0 || c.MaxEachPostBytes != 0 || c.PacketUpConcurrency != 0 {
+			return fmt.Errorf("%w: HTTP/2 fields (path, split_path, sni, server_addr, h2_mode, downlink_addr, tls_cert_sha256, h2_streams, max_each_post_bytes, packet_up_concurrency) are not allowed with transport \"xdrop\"", ErrInvalidConfig)
 		}
 		if err := c.XDrop.Validate(); err != nil {
 			return err
@@ -1302,14 +1331,36 @@ func decodePSKField(field, raw string) ([]byte, error) {
 func validateKeyEntropy(field string, key []byte) error {
 	var seen [256]bool
 	distinct := 0
+	zeroRun := 0
 	for _, v := range key {
 		if !seen[v] {
 			seen[v] = true
 			distinct++
 		}
+		if v == 0 {
+			zeroRun++
+			if zeroRun >= 8 {
+				return fmt.Errorf("%w: %s has insufficient entropy (zero run >= 8 bytes)", ErrInvalidConfig, field)
+			}
+		} else {
+			zeroRun = 0
+		}
 	}
-	if distinct < 12 {
-		return fmt.Errorf("%w: %s has insufficient entropy (%d distinct bytes, want >= 12)", ErrInvalidConfig, field, distinct)
+	if distinct < 16 {
+		return fmt.Errorf("%w: %s has insufficient entropy (%d distinct bytes, want >= 16)", ErrInvalidConfig, field, distinct)
+	}
+	if len(key) >= 3 {
+		step := key[1] - key[0]
+		constStep := true
+		for i := 2; i < len(key); i++ {
+			if key[i]-key[i-1] != step {
+				constStep = false
+				break
+			}
+		}
+		if constStep {
+			return fmt.Errorf("%w: %s has insufficient entropy (constant arithmetic progression)", ErrInvalidConfig, field)
+		}
 	}
 	return nil
 }
@@ -1357,11 +1408,20 @@ func validateAPIToken(token string) error {
 	if len(token) < MinAPITokenLen || len(token) > MaxAPITokenLen {
 		return fmt.Errorf("%w: api_token length %d out of range [%d, %d]", ErrInvalidConfig, len(token), MinAPITokenLen, MaxAPITokenLen)
 	}
+	var seen [128]bool
+	distinct := 0
 	for i := 0; i < len(token); i++ {
 		c := token[i]
 		if c < 0x21 || c > 0x7e {
 			return fmt.Errorf("%w: api_token must contain only printable non-whitespace ASCII", ErrInvalidConfig)
 		}
+		if !seen[c] {
+			seen[c] = true
+			distinct++
+		}
+	}
+	if distinct < 10 {
+		return fmt.Errorf("%w: api_token has insufficient entropy (%d distinct characters, want >= 10)", ErrInvalidConfig, distinct)
 	}
 	return nil
 }

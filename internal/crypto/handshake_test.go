@@ -291,8 +291,8 @@ func TestRecordLimitAndClearKeys(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sealer.SetMaxRecordsForTest(2)
-	opener.SetMaxRecordsForTest(2)
+	sealer.SetMaxRecordsForTest(3)
+	opener.SetMaxRecordsForTest(3)
 
 	buf := AcquireEnvelopeBuf()
 	defer ReleaseEnvelopeBuf(buf)
@@ -307,8 +307,42 @@ func TestRecordLimitAndClearKeys(t *testing.T) {
 			t.Fatalf("open %d failed: %v", i, oerr)
 		}
 	}
+	if sealer.Seq() != 3 || opener.Next() != 3 {
+		t.Fatalf("expected seq/next == 3 at strict < lim boundary, got %d/%d", sealer.Seq(), opener.Next())
+	}
 	if _, serr := SealEnvelope(sealer, []byte("limit"), false, DefaultMaxBatchBytes, buf[:]); !errors.Is(serr, ErrRecordLimitReached) {
-		t.Fatalf("expected ErrRecordLimitReached, got %v", serr)
+		t.Fatalf("expected ErrRecordLimitReached at seq == lim, got %v", serr)
+	}
+	if _, oerr := opener.Open(buf[:0], []byte("dummy"), nil); !errors.Is(oerr, ErrRecordLimitReached) {
+		t.Fatalf("expected Opener ErrRecordLimitReached at next == lim, got %v", oerr)
+	}
+
+	// Verify exact 2^23 strict boundary (SeqNum < 2^23): 2^23-1 succeeds, 2^23 is rejected.
+	sealer2, err := NewSealerWithCipher(key[:], CipherAES128GCM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opener2, err := NewOpenerWithCipher(key[:], CipherAES128GCM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sealer2.seq.Store(MaxRecordsAES128GCM - 1)
+	opener2.next = MaxRecordsAES128GCM - 1
+	envLast, serr := SealEnvelope(sealer2, []byte("last"), false, DefaultMaxBatchBytes, buf[:])
+	if serr != nil {
+		t.Fatalf("seal at 2^23-1 failed: %v", serr)
+	}
+	if plain, _, oerr := OpenEnvelope(opener2, envLast, buf[:]); oerr != nil || !bytes.Equal(plain, []byte("last")) {
+		t.Fatalf("open at 2^23-1 failed: %v", oerr)
+	}
+	if sealer2.Seq() != MaxRecordsAES128GCM {
+		t.Fatalf("sealer2.Seq() = %d, want %d", sealer2.Seq(), MaxRecordsAES128GCM)
+	}
+	if _, serr := SealEnvelope(sealer2, []byte("over"), false, DefaultMaxBatchBytes, buf[:]); !errors.Is(serr, ErrRecordLimitReached) {
+		t.Fatalf("expected ErrRecordLimitReached at exact 2^23, got %v", serr)
+	}
+	if _, oerr := opener2.Open(buf[:0], []byte("dummy"), nil); !errors.Is(oerr, ErrRecordLimitReached) {
+		t.Fatalf("expected Opener ErrRecordLimitReached at exact 2^23, got %v", oerr)
 	}
 
 	sealer.ClearKeys()

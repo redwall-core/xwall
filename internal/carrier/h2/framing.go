@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"sync"
+	"sync/atomic"
 
 	"github.com/redwall-core/xwall/v2/internal/carrier"
 )
@@ -46,6 +47,8 @@ type cappedChunkReader struct {
 	data     []byte
 	off      int
 	maxChunk int
+	owner    *packetUpBuf
+	closed   atomic.Bool
 }
 
 func (r *cappedChunkReader) Read(p []byte) (int, error) {
@@ -67,6 +70,48 @@ func (r *cappedChunkReader) Read(p []byte) (int, error) {
 	return n, nil
 }
 
+func (r *cappedChunkReader) Close() error {
+	if r.owner != nil && !r.closed.Swap(true) {
+		r.owner.release()
+	}
+	return nil
+}
+
+func (r *cappedChunkReader) finiteBytes() []byte {
+	if r.off >= len(r.data) {
+		return nil
+	}
+	b := r.data[r.off:]
+	r.off = len(r.data)
+	return b
+}
+
+// packetUpBuf wraps a pooled packet-up POST chunk buffer with an atomic
+// reference count so the buffer is returned to packetUpChunkBufPool only after
+// both postWorker and any background chromeH2Conn.writeRequestBody goroutine
+// have finished referencing it (e.g. on an early HTTP/2 204/200 response).
+type packetUpBuf struct {
+	buf    []byte
+	refs   atomic.Int32
+	pooled bool
+}
+
+func (pb *packetUpBuf) retain() {
+	if pb != nil {
+		pb.refs.Add(1)
+	}
+}
+
+func (pb *packetUpBuf) release() {
+	if pb == nil {
+		return
+	}
+	if pb.refs.Add(-1) == 0 && pb.pooled && cap(pb.buf) == DefaultMaxEachPostBytes {
+		pb.buf = pb.buf[:cap(pb.buf)]
+		packetUpChunkBufPool.Put(pb)
+	}
+}
+
 var (
 	frameBufPool = sync.Pool{
 		New: func() any { return new([coalesceFrameBufSize]byte) },
@@ -74,7 +119,30 @@ var (
 	hdrBufPool = sync.Pool{
 		New: func() any { return new([5]byte) },
 	}
+	packetUpChunkBufPool = sync.Pool{
+		New: func() any {
+			return &packetUpBuf{
+				buf:    make([]byte, DefaultMaxEachPostBytes),
+				pooled: true,
+			}
+		},
+	}
 )
+
+func getPacketUpBuf(n int) (*packetUpBuf, []byte) {
+	if n <= DefaultMaxEachPostBytes {
+		pb := packetUpChunkBufPool.Get().(*packetUpBuf)
+		pb.refs.Store(1)
+		return pb, pb.buf[:n]
+	}
+	pb := &packetUpBuf{buf: make([]byte, n)}
+	pb.refs.Store(1)
+	return pb, pb.buf[:n]
+}
+
+func putPacketUpBuf(pb *packetUpBuf) {
+	pb.release()
+}
 
 var (
 	// ErrMessageTooLarge is returned when an incoming HTTP/2 framing header

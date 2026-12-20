@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"strconv"
 	"strings"
 )
 
@@ -81,7 +82,11 @@ func parseProxyV1(br *bufio.Reader, fallbackIP string) (string, error) {
 	if len(line) < 2 || line[len(line)-2] != '\r' || line[len(line)-1] != '\n' {
 		return "", fmt.Errorf("%w: v1 missing CRLF", ErrInvalidProxyProtocol)
 	}
-	fields := strings.Split(string(line[:len(line)-2]), " ")
+	raw := line[:len(line)-2]
+	if bytes.IndexByte(raw, 0) >= 0 {
+		return "", fmt.Errorf("%w: v1 contains NUL byte", ErrInvalidProxyProtocol)
+	}
+	fields := strings.Split(string(raw), " ")
 	if len(fields) < 2 || fields[0] != "PROXY" {
 		return "", fmt.Errorf("%w: malformed v1 header", ErrInvalidProxyProtocol)
 	}
@@ -91,11 +96,37 @@ func parseProxyV1(br *bufio.Reader, fallbackIP string) (string, error) {
 	if len(fields) != 6 || (fields[1] != "TCP4" && fields[1] != "TCP6") {
 		return "", fmt.Errorf("%w: unsupported v1 proto", ErrInvalidProxyProtocol)
 	}
-	ip, err := netip.ParseAddr(fields[2])
-	if err != nil {
+	srcIP, err := netip.ParseAddr(fields[2])
+	if err != nil || srcIP.Is4In6() || srcIP.Zone() != "" {
 		return "", fmt.Errorf("%w: invalid v1 src ip", ErrInvalidProxyProtocol)
 	}
-	return ip.Unmap().String(), nil
+	dstIP, err := netip.ParseAddr(fields[3])
+	if err != nil || dstIP.Is4In6() || dstIP.Zone() != "" {
+		return "", fmt.Errorf("%w: invalid v1 dst ip", ErrInvalidProxyProtocol)
+	}
+	if fields[1] == "TCP4" && (!srcIP.Is4() || !dstIP.Is4()) {
+		return "", fmt.Errorf("%w: v1 TCP4 family mismatch", ErrInvalidProxyProtocol)
+	}
+	if fields[1] == "TCP6" && (!srcIP.Is6() || !dstIP.Is6()) {
+		return "", fmt.Errorf("%w: v1 TCP6 family mismatch", ErrInvalidProxyProtocol)
+	}
+	if !isValidProxyV1Port(fields[4]) || !isValidProxyV1Port(fields[5]) {
+		return "", fmt.Errorf("%w: invalid v1 port", ErrInvalidProxyProtocol)
+	}
+	return srcIP.String(), nil
+}
+
+func isValidProxyV1Port(s string) bool {
+	if len(s) == 0 || len(s) > 5 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	p, err := strconv.Atoi(s)
+	return err == nil && p >= 0 && p <= 65535
 }
 
 func parseProxyV2(br *bufio.Reader, fallbackIP string) (string, error) {

@@ -358,7 +358,7 @@ func TestVanillaProtocolFidelity(t *testing.T) {
 	zeroMax := 0
 	_, addrZero, _, _, _ := newTestServerEnv(t, func(cfg *ServerConfig) {
 		cfg.MaxPlayers = &zeroMax
-		cfg.MOTD = "VanillaAudit MOTD"
+		cfg.MOTD = "VanillaFidelity MOTD"
 	})
 	conn, err := testDialTCP(addrZero, 5*time.Second)
 	if err != nil {
@@ -382,7 +382,7 @@ func TestVanillaProtocolFidelity(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read slp json: %v", err)
 	}
-	wantJSON := `{"description":"VanillaAudit MOTD","players":{"max":0,"online":0},"version":{"name":"26.3","protocol":777},"enforcesSecureChat":true}`
+	wantJSON := `{"description":"VanillaFidelity MOTD","players":{"max":0,"online":0},"version":{"name":"26.3","protocol":777},"enforcesSecureChat":true}`
 	if rawJSON != wantJSON {
 		t.Fatalf("SLP JSON mismatch:\n got: %s\nwant: %s", rawJSON, wantJSON)
 	}
