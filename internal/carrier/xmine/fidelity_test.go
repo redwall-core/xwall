@@ -599,14 +599,18 @@ func TestVanillaProtocolFidelity(t *testing.T) {
 		t.Fatalf("decoy login kick arrived too fast (%v < 110ms)", decoyDur)
 	}
 
-	// 11. Default rate limiter handles 80 concurrent SLP pings (80/80).
+	// 11. Default rate limiter handles 80 rapid SLP pings (80/80) within the
+	// per-IP concurrent pre-auth cap (defaultMaxPreAuthPerIP = 16).
 	var wg sync.WaitGroup
 	var okCount int
 	var okMu sync.Mutex
+	sem := make(chan struct{}, defaultMaxPreAuthPerIP/2)
 	for i := 0; i < 80; i++ {
 		wg.Add(1)
+		sem <- struct{}{}
 		go func() {
 			defer wg.Done()
+			defer func() { <-sem }()
 			c, derr := testDialTCP(addr, 5*time.Second)
 			if derr != nil {
 				return
@@ -626,7 +630,7 @@ func TestVanillaProtocolFidelity(t *testing.T) {
 	}
 	wg.Wait()
 	if okCount != 80 {
-		t.Fatalf("expected 80/80 concurrent SLP pings with default rate limit, got %d/80", okCount)
+		t.Fatalf("expected 80/80 rapid SLP pings with default rate limit, got %d/80", okCount)
 	}
 
 	// 12. DNS SRV target validation rejects private/loopback targets by default.
@@ -1058,12 +1062,15 @@ func TestSLPBurst80Concurrent(t *testing.T) {
 
 	const burst = 80
 	errCh := make(chan error, burst)
+	sem := make(chan struct{}, defaultMaxPreAuthPerIP/2)
 	var wg sync.WaitGroup
 	t0 := time.Now()
 	for i := 0; i < burst; i++ {
 		wg.Add(1)
+		sem <- struct{}{}
 		go func(idx int) {
 			defer wg.Done()
+			defer func() { <-sem }()
 			c, err := testDialTCP(addr, 5*time.Second)
 			if err != nil {
 				errCh <- fmt.Errorf("conn %d dial: %w", idx, err)

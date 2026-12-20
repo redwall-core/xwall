@@ -62,7 +62,7 @@ func hardeningDialTCP(t *testing.T, addr string) net.Conn {
 	return c
 }
 
-func startTestXMineServer(t *testing.T, cfg ServerConfig) (*Server, string) {
+func startTestXMineServer(t *testing.T, cfg ServerConfig) string {
 	t.Helper()
 	if cfg.SrvCtx == nil {
 		cfg.SrvCtx, _, _ = newTestXMineServerCtx(t)
@@ -88,7 +88,7 @@ func startTestXMineServer(t *testing.T, cfg ServerConfig) (*Server, string) {
 		_ = srv.Close()
 		<-done
 	})
-	return srv, ln.Addr().String()
+	return ln.Addr().String()
 }
 
 func buildHandshakePacket(protoVer int32, serverAddr string, nextState int32) []byte {
@@ -131,11 +131,19 @@ func TestXMinePreAuthAndFallbackLimitsNoLeak(t *testing.T) {
 		fbConnsMu.Unlock()
 	}()
 
-	srv, addr := startTestXMineServer(t, ServerConfig{
+	srvCtx, _, _ := newTestXMineServerCtx(t)
+	srv, err := NewServer(ServerConfig{
+		SrvCtx:       srvCtx,
 		FallbackAddr: fbLn.Addr().String(),
+		OnLink: func(carrier.Link, *crypto.PeerInfo, *crypto.Sealer, *crypto.Opener) error {
+			return nil
+		},
 	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
 
-	// Verify default semaphore capacities.
+	// Verify default semaphore capacities before overriding for the test.
 	if cap(srv.globalPreAuthSem) != defaultMaxConcurrentPreAuth {
 		t.Fatalf("globalPreAuthSem cap = %d, want %d", cap(srv.globalPreAuthSem), defaultMaxConcurrentPreAuth)
 	}
@@ -147,11 +155,25 @@ func TestXMinePreAuthAndFallbackLimitsNoLeak(t *testing.T) {
 		t.Fatalf("rsaDecryptSem cap = %d, want %d", cap(srv.rsaDecryptSem), wantRSA)
 	}
 
-	// Override limits to small values for deterministic exhaustion testing.
+	// Override limits BEFORE starting Serve so there is no data race with the accept loop.
 	srv.globalPreAuthSem = make(chan struct{}, 3)
 	srv.maxPreAuthPerIP = 2
 	srv.fallbackSem = make(chan struct{}, 2)
 	srv.preAuthTimeout.Store(int64(2 * time.Second))
+
+	ln := hardeningListenTCP(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = srv.Serve(ctx, ln)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		_ = srv.Close()
+		<-done
+	})
+	addr := ln.Addr().String()
 
 	// 1. Per-IP pre-auth limit (2): 3rd silent connection from same IP must be dropped.
 	c1 := hardeningDialTCP(t, addr)
@@ -328,7 +350,7 @@ func TestXMineFallbackBridgeHalfClose(t *testing.T) {
 
 func TestXMineIncompatibleProtoImmediateAndTransferFallback(t *testing.T) {
 	t.Run("IncompatibleProtoImmediateWithoutLoginStart", func(t *testing.T) {
-		_, addr := startTestXMineServer(t, ServerConfig{
+		addr := startTestXMineServer(t, ServerConfig{
 			ProtocolVersion: 766,
 			VersionName:     "1.20.6",
 		})
@@ -374,7 +396,7 @@ func TestXMineIncompatibleProtoImmediateAndTransferFallback(t *testing.T) {
 			_, _ = bc.Write([]byte("TRANSFER_BACKEND_OK"))
 		}()
 
-		_, addr := startTestXMineServer(t, ServerConfig{
+		addr := startTestXMineServer(t, ServerConfig{
 			FallbackAddr: fbLn.Addr().String(),
 		})
 		conn := hardeningDialTCP(t, addr)
@@ -590,7 +612,7 @@ func TestXMineBungeeCordServerAddressWithFallback(t *testing.T) {
 			_, _ = bc.Write([]byte("BUNGEE_OK"))
 		}()
 
-		_, addr := startTestXMineServer(t, ServerConfig{
+		addr := startTestXMineServer(t, ServerConfig{
 			FallbackAddr: fbLn.Addr().String(),
 		})
 		conn := hardeningDialTCP(t, addr)
@@ -611,7 +633,7 @@ func TestXMineBungeeCordServerAddressWithFallback(t *testing.T) {
 	})
 
 	t.Run("RejectedWithoutFallbackAddr", func(t *testing.T) {
-		_, addr := startTestXMineServer(t, ServerConfig{})
+		addr := startTestXMineServer(t, ServerConfig{})
 		conn := hardeningDialTCP(t, addr)
 		defer func() { _ = conn.Close() }()
 
